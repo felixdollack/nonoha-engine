@@ -64,6 +64,8 @@ class NodeGraphModel(BaseModel):
     inputs: dict[str, PortModel]
     outputs: dict[str, PortModel]
     edges: list[EdgeModel]
+    # Only clients of level "full" see inside it (docs: "Access")
+    hidden: bool = False
 
 
 class NodeFlowModel(BaseModel):

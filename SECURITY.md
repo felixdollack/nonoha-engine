@@ -16,10 +16,12 @@ Do not open public issues for security reports.
 - **Plugins are arbitrary Python packages.** The engine imports and
   executes every plugin enabled in the plugins directory. Only install
   plugins from sources you trust.
-- **The API has no authentication.** The engine binds to 127.0.0.1 by
-  default, and its REST/WebSocket API is unauthenticated. Do not bind it
-  to interfaces reachable from untrusted networks (`--host 0.0.0.0`)
-  without an authenticating proxy in front of it.
+- **Without a token list, the API lets everyone in.** The engine binds to
+  127.0.0.1 by default. Since 1.3 it can require tokens (`--access-file`,
+  `--anonymous-level`; AGENTS.md "Access"), but a token crosses the network
+  in plain text: it keeps out who has none, not who listens on the network.
+  Do not bind it to interfaces reachable from untrusted networks
+  (`--host 0.0.0.0`) without TLS and an authenticating proxy in front of it.
 
 ## Supported versions
 

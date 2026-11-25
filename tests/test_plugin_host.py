@@ -92,11 +92,23 @@ def test_plugins_default_to_the_engine_root(tmp_path):
     class Args:
         plugins_path = None
 
-    assert _plugins_path(Args, tmp_path) == tmp_path / "plugins"
+    config = RuntimeConfig(app_dir=str(tmp_path))
+    assert _plugins_path(Args, config) == tmp_path.resolve() / "plugins"
     Args.plugins_path = str(tmp_path / "elsewhere")
-    assert _plugins_path(Args, tmp_path) == tmp_path / "elsewhere"
+    assert _plugins_path(Args, config) == tmp_path / "elsewhere"
     # No plugins/ (or no manifest.json): nothing is loaded, nothing fails
     PluginHost().load_plugins(tmp_path / "plugins", NodeRegistry())
+
+
+def test_a_program_without_external_plugins_reads_none(tmp_path):
+    class Args:
+        plugins_path = None
+
+    config = RuntimeConfig(app_dir=str(tmp_path), external_plugins=False)
+    assert _plugins_path(Args, config) is None  # <app_dir>/plugins is not read
+    Args.plugins_path = str(tmp_path / "elsewhere")
+    with pytest.raises(SystemExit):
+        _plugins_path(Args, config)
 
 
 def test_the_engine_root_is_the_app_dir_when_stated(tmp_path, monkeypatch):

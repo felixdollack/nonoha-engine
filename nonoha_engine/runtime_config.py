@@ -3,7 +3,6 @@ from typing import Any
 
 @dataclass
 class RuntimeConfig:
-    includes_fbc_commands: bool = False
     default_host: str = "127.0.0.1"
     default_port: int = 8000
     builtin_plugins: tuple = () # modules
@@ -31,3 +30,20 @@ class RuntimeConfig:
     env_file: str | None = None
     # An app's identity ([A-Za-z0-9._-]); picks its per-user folder
     app_id: str | None = None
+    # Who may do what (docs: "Access"). The launcher's values are the most a
+    # start may allow: the command line can only narrow them.
+    # What a client without a token may do: "none", "use" or "full" (every
+    # route; the engine as it always was). --anonymous-level narrows it.
+    anonymous_level: str = "full"
+    # The token list (--access-file overrides). None: with app_id,
+    # <per-user dir>/nonoha/apps/<app_id>/access.json; without, no list.
+    access_file: str | None = None
+    # Tokens of level "full" the launcher fixes, as "sha256:<hex>" of each
+    # token. Given, the token list may hold "use" tokens only.
+    full_tokens: tuple[str, ...] = ()
+    # The flow's key (GraphCipher.new_key()): given, graph files are read and
+    # written encrypted, and only so (a plain definition stops the start).
+    graph_key: str | None = None
+    # Whether plugins outside the program are loaded (<app_dir>/plugins,
+    # --plugins); False refuses --plugins, also for subcommands.
+    external_plugins: bool = True

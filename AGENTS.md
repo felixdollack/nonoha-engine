@@ -292,7 +292,8 @@ deployment's own copy.
 
 ## Access from Browsers and Other Machines
 
-The engine has no login: whoever reaches it can edit graphs and run code.
+Without a token list, the engine lets anyone who reaches it do everything:
+edit graphs and run code. With one (Access, below), a client needs a token.
 
 - It refuses requests from other web sites (CSRF) and from rebound host
   names (DNS rebinding): `Origin` must be the same origin or loopback, or,
@@ -311,8 +312,75 @@ The engine has no login: whoever reaches it can edit graphs and run code.
   (repeatable; `.example.com` also allows subdomains). Pages on other sites:
   `--allow-origin https://dash.example.com`. Built apps:
   `RuntimeConfig(allow_hosts=(...), allow_origins=(...))`.
+- Data files are served (`?raw`) with `Content-Security-Policy: sandbox` and
+  `X-Content-Type-Options: nosniff`: a file of the data folder shown in a
+  browser runs no script on the engine's origin, where it could call the API.
 - `--host 0.0.0.0` (or a public tunnel) lets anyone who reaches the port
-  edit graphs and run code on this machine.
+  edit graphs and run code on this machine, unless the anonymous level is
+  below `full` (Access).
+
+## Access: tokens, levels and hidden graphs (1.3+)
+
+Every request and WebSocket gets one of three levels:
+
+| Level | What it may do |
+| --- | --- |
+| `none` | nothing (`401`) |
+| `use` | what the flow offers: the visible graphs (definition, nodes, edges, ports, output values, layout, inspector), sending to endpoints, graph properties, `data/` read and write, environment values, data links, the catalog and plugins |
+| `full` | everything: editing, starting and stopping graphs, tokens, hiding graphs |
+
+- A token (`nnt_` + 32 random bytes) is sent as `Authorization: Bearer`. A
+  browser WebSocket, which cannot set headers, offers the subprotocols
+  `nonoha` and `nonoha.token.<token>`; the engine answers `nonoha`.
+- A client without a token gets the anonymous level: the narrowest of
+  `RuntimeConfig(anonymous_level=...)` (the ceiling, default `full`),
+  `--anonymous-level` and the list's `anonymous_level`. Default `full`: as
+  before 1.3.
+- The token list (`--access-file PATH`, or `<per-user dir>/nonoha/apps/<app_id>/access.json`)
+  holds hashes only. While the engine runs it owns the list (an OS lock on
+  `access.json.lock`) and changes it through the API; while it is stopped,
+  `main.py --access-file PATH access issue|list|revoke|anonymous` does.
+- Every route has a level in one table (`node_flow/router.py`
+  `ROUTE_LEVELS`; a route missing from it needs `full`, and a test checks the
+  table against the routes). A refusal is `401` with `WWW-Authenticate`
+  (reason `token`) or `403` with reason `level` or `hidden`.
+- Revoking a token, lowering the anonymous level or hiding a graph closes the
+  WebSockets that may no longer stay.
+- Files a browser opens without a header (an image, a new tab) use a data
+  link: `POST /node-flow/graphs/{g}/data-links` returns a signed address
+  (HMAC, at most 24 h, until the token is revoked or the engine restarts).
+
+### Hidden graphs and thin graphs
+
+A graph with `"hidden": true` in its definition (`PUT /node-flow/graphs/{g}/hidden`,
+full) exists only for full clients: the others get `403` (reason `hidden`) and
+do not see it in lists. Names are not secret. A `GraphControl` in a visible
+graph cannot reach a hidden one.
+
+To give a customer ports but not the design, split it in two graphs:
+
+1. The design (nodes and wiring) goes into a hidden graph with input and
+   output ports.
+2. A thin visible graph holds a `GraphProxy` of it and wires the proxy to its
+   own ports. The proxy passes its latest input values when the target
+   loads, so the order the graphs load in does not matter.
+3. Editor nodes (inputs, displays) connect to the visible graph's own ports,
+   never to the proxy directly: a client below `full` sees the read-only view,
+   which draws the ports and the editor nodes on them, not the engine nodes.
+
+An editor served by an engine before 1.3 cannot open a protected engine (it
+sends no token).
+
+### Sealed builds
+
+`RuntimeConfig(graph_key=..., full_tokens=(...), anonymous_level="use",
+external_plugins=False)` is what nonoha Hub's sealed build generates: the
+graph files are read only encrypted with `graph_key` (`main.py
+encrypt-graphs VNF`, the key on stdin; a plain definition next to them stops
+the start), the developer's tokens are baked in as hashes (the list may then
+hold `use` tokens only), and no plugin is loaded from outside the app. The
+key is in the program: reading its code reveals the design. That is the
+strength aimed at.
 
 ## Node Implementation
 
@@ -538,12 +606,38 @@ The graph (`app.vng`) must define input/output ports in `graph.json`:
 
 If the app needs data from another graph, use GraphProxy nodes. A GraphProxy
 resolves its target by name within the same flow (the loaded `.vnf`), via the
-graph's `parent_flow` — so the target graph must be listed **before** the
-referencing graph in `flow.json`. GraphProxy, GraphLoaded and
-GraphPropertiesChanged are implemented in `nonoha-core`
+graph's `parent_flow`. The target may be listed before or after the
+referencing graph in `flow.json`, and may be stopped, started or replaced
+while the engine runs: the proxy keeps its ports and edges while the target is
+away and binds to the graph that runs under the name then. GraphProxy,
+GraphLoaded and GraphPropertiesChanged are implemented in `nonoha-core`
 (`nonoha_core/nodes/graph_nodes.py`) and registered by core's
-`register_nodes()`; only the WebSocket-based PortValuesSend node remains
-engine-side.
+`register_nodes()`; the WebSocket-based PortValuesSend node and GraphControl
+are engine-side.
+
+### Changing graphs while the engine runs
+
+While the engine runs, it is the only writer of `flow.json` and of the graph
+files (it saves what it holds, so an edited file is overwritten). Change
+graphs through its API instead (`docs/api-reference.md`, "Graphs While the
+Engine Runs"); edit the files directly only while the engine is stopped.
+
+- Small steps (a node, an edge, a property): the node, edge and property
+  routes, as the editor uses them. The graph runs in every state in between.
+- A whole change at once: `GET /node-flow/graphs/{name}/definition`, change
+  the definition, `PUT` it back with `base_revision`. It is validated before
+  anything changes, and rolled back when it does not start. A 409 means
+  someone else (the person at the editor) changed the graph meanwhile: read
+  it again and redo your change on top of theirs.
+- `POST …/start`, `POST …/stop`, and `PUT /node-flow/flow/startup` for the
+  list of graphs loaded at start. `GET /node-flow/flow` shows every graph.
+- New node types need a restart: plugin code is loaded when the engine
+  starts.
+
+A node must not touch the outside in `__init__` or `set_properties` (open a
+device, bind a port, start a connection): a definition is built to validate
+it while the present graph still runs. Acquire in `activate()`, release in
+`finalize()`.
 
 ## Graph Editor Settings (Node Layout)
 
@@ -609,6 +703,13 @@ GET  /node-flow/capabilities                        # Engine version and feature
 GET  /node-flow/plugins                             # Loaded plugins (+ static path, rev)
 GET  /plugins/{plugin_id}/static/...                 # Plugin static files (views)
 WS   /node-flow/graphs/{graph}/inspector/ws         # Inspector (sampling, activity)
+GET    /node-flow/tokens/me                         # Who this client is: its level (and token id and name)
+GET    /node-flow/tokens                            # Token list (full; never values)
+POST   /node-flow/tokens  {"name": "...", "level": "use"}  # Issue (full); the value is in this answer only
+DELETE /node-flow/tokens/{id}                       # Revoke (full)
+PUT    /node-flow/access/anonymous-level            # What a client without a token may do (full)
+PUT    /node-flow/graphs/{graph}/hidden  {"hidden": true}  # Hide a graph from all but full (full)
+POST   /node-flow/graphs/{graph}/data-links         # A signed address for data files (use, with a token)
 GET    /node-flow/env                               # Environment value names and status (never values)
 PUT    /node-flow/env/{name}  {"value": "..."}       # Set a declared value (written to .env)
 DELETE /node-flow/env/{name}                         # Remove it

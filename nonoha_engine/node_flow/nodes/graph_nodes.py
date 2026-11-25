@@ -5,8 +5,10 @@ import asyncio
 import websockets
 from enum import Enum
 
+from nonoha_core import environment
 from nonoha_core.node import (
     BaseNode,
+    EnvDoc,
     NodeDoc,
     replace_node_input_port,
 )
@@ -45,11 +47,13 @@ class ConnectionStatus(Enum):
 class PortValuesSendNode(BaseNode):
     @classmethod
     def describe(cls, properties=None):
+        token_env = str((properties or {}).get("token_env", ""))
         return NodeDoc(
             description="Send port values to a remote graph via WebSocket",
             category="Graph",
             inputs={"values": ""},
             outputs={"status": ""},
+            env=(EnvDoc(token_env, "A token of the engine at 'url', when that engine asks for one"),) if token_env else (),
         )
 
     PROPERTIES = {
@@ -78,6 +82,14 @@ class PortValuesSendNode(BaseNode):
             "data_type": "str",
             "default_value": "f32",
         },
+        "token_env": {
+            "description": (
+                "Name of the environment value holding a token of the engine at 'url' (an engine that asks for one); "
+                "sent as 'Authorization: Bearer' each time the node connects. Empty: no token"
+            ),
+            "data_type": "str",
+            "default_value": "",
+        },
     }
 
     def __init__(self, name: str):
@@ -89,6 +101,7 @@ class PortValuesSendNode(BaseNode):
         self._target_port = str(self.properties["target_port"])
         self._auto_reconnect = bool(self.properties["auto_reconnect"])
         self._reconnect_interval = float(self.properties["reconnect_interval"])
+        self._token_env = str(self.properties["token_env"])
 
         # WebSocket connection
         self._websocket: Optional[websockets.ClientConnection] = None
@@ -174,7 +187,10 @@ class PortValuesSendNode(BaseNode):
                 try:
                     # Connect
                     self._update_status(ConnectionStatus.CONNECTING)
-                    self._websocket = await websockets.connect(url)
+                    # Read when connecting: a changed token takes effect on the next connection
+                    token = environment.get(self._token_env) if self._token_env else None
+                    headers = {"Authorization": f"Bearer {token}"} if token else None
+                    self._websocket = await websockets.connect(url, additional_headers=headers)
                     self._is_connected = True
                     self._update_status(ConnectionStatus.CONNECTED)
                     logger.info(f"{self.name}: Connected to {url}")
@@ -302,6 +318,12 @@ class PortValuesSendNode(BaseNode):
         if "target_port" in properties:
             new_target_port = str(properties["target_port"])
 
+        new_token_env = self._token_env
+        if "token_env" in properties:
+            new_token_env = str(properties["token_env"])
+            if new_token_env != self._token_env:
+                reconnect_needed = True
+
         if "auto_reconnect" in properties:
             new_auto_reconnect = bool(properties["auto_reconnect"])
 
@@ -357,6 +379,9 @@ class PortValuesSendNode(BaseNode):
 
         self._reconnect_interval = new_reconnect_interval
         self.properties["reconnect_interval"] = self._reconnect_interval
+
+        self._token_env = new_token_env
+        self.properties["token_env"] = self._token_env
 
         # Trigger reconnect event if needed (after all values are updated)
         if trigger_reconnect_event:

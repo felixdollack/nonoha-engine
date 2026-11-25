@@ -89,10 +89,11 @@ def test_proxy_binds_and_forwards_through_vnf():
     asyncio.run(_test())
 
 
-def test_proxy_stays_unbound_when_target_loads_later():
+def test_proxy_binds_when_its_target_loads_later():
     async def _test():
         with tempfile.TemporaryDirectory() as tmp:
-            # main is listed first, so "source" is unknown when the proxy binds
+            # main is listed first: "source" is not there yet when the proxy is made.
+            # The proxy binds when "source" is added, and its edges are made then.
             vnf = _write_vnf(pathlib.Path(tmp), ["main", "source"])
             flow = _make_flow()
             await flow.load_node_flow_from_path(vnf)
@@ -100,8 +101,41 @@ def test_proxy_stays_unbound_when_target_loads_later():
             main = flow.get_graph("main")
             assert main is not None
             proxy = main.get_node("GraphProxy_1")
-            assert set(proxy.inputs.keys()) == {"@graph_name"}
-            assert proxy.outputs == {}
+            assert set(proxy.inputs.keys()) == {"@graph_name", "in"}
+            assert set(proxy.outputs.keys()) == {"out"}
+
+            received: list[list] = []
+            main.outputs["y"].subscribe(1, lambda values: received.append(values))
+            main.inputs["x"].dispatch([np.array([-2.5], dtype=np.float32)])
+            np.testing.assert_array_equal(received[-1][0], np.array([2.5], dtype=np.float32))
+
+            flow.finalize()
+
+    asyncio.run(_test())
+
+
+def test_the_target_gets_the_latest_value_sent_before_it_was_there():
+    async def _test():
+        with tempfile.TemporaryDirectory() as tmp:
+            # Only main runs: the proxy has no target, no ports, and its edges wait
+            vnf = _write_vnf(pathlib.Path(tmp), ["main"])
+            flow = _make_flow()
+            await flow.load_node_flow_from_path(vnf)
+            main = flow.get_graph("main")
+            received: list[list] = []
+            main.outputs["y"].subscribe(1, lambda values: received.append(values))
+            main.inputs["x"].dispatch([np.array([-3.0], dtype=np.float32)])
+            assert received == []
+
+            # The target starts: it gets the value that was sent before it was there
+            flow.start_graph("source")
+            np.testing.assert_array_equal(received[-1][0], np.array([3.0], dtype=np.float32))
+
+            # Stopped and started again: it gets the latest value again
+            flow.stop_graph("source")
+            main.inputs["x"].dispatch([np.array([-4.0], dtype=np.float32)])
+            flow.start_graph("source")
+            np.testing.assert_array_equal(received[-1][0], np.array([4.0], dtype=np.float32))
 
             flow.finalize()
 

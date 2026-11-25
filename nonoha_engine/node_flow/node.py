@@ -1,8 +1,7 @@
 import asyncio
 from enum import Enum
 from functools import reduce
-import pathlib
-import json
+import hashlib
 import struct
 import threading
 from typing import Any
@@ -10,8 +9,8 @@ from fastapi import WebSocket, WebSocketDisconnect
 import numpy as np
 import logging
 
-from nonoha_engine.file_binary_converts import file_binary_converts
 from .data_storage import DataStorage
+from .graph_files import NAME, GraphFiles
 
 from nonoha_core.node import BaseNode, BaseNodeGraph, Edge, NodeGraphPersist
 from nonoha_core.port import (
@@ -59,21 +58,20 @@ _U32 = struct.Struct(">I")
 _SHAPES = tuple(struct.Struct(f">{n}H") for n in range(8))
 
 
-class GraphFileExtension(Enum):
-    JSON = 0
-    VJB = 1
+_CLOSING: set[asyncio.Future] = set()  # close tasks in flight (a task needs someone to hold it)
+
+
+async def _close_quietly(websocket: WebSocket):
+    try:
+        await websocket.close(code=1012)
+    except Exception:
+        pass  # it was closing already
 
 
 class FileNodeGraphPersist(NodeGraphPersist):
-    def __init__(
-        self,
-        graph_file_model: file_model.NodeGraphModel,
-        graph_dir_path: pathlib.Path,
-        graph_file_extension: GraphFileExtension,
-    ):
+    def __init__(self, graph_file_model: file_model.NodeGraphModel, files: GraphFiles):
         self._graph_file_model = graph_file_model
-        self._graph_dir_path = graph_dir_path
-        self._graph_file_extension = graph_file_extension
+        self.files = files
         self.readonly = False
         self._save_handle: asyncio.TimerHandle | None = None
         self._save_lock = threading.Lock()
@@ -82,12 +80,35 @@ class FileNodeGraphPersist(NodeGraphPersist):
 
     @property
     def data_dir_path(self):
-        return self._graph_dir_path / "data"
+        return self.files.data_dir_path
+
+    @property
+    def model(self) -> file_model.NodeGraphModel:
+        """The definition as it is now (what the next save writes)."""
+        return self._graph_file_model
+
+    def revision(self) -> str:
+        """A digest of the definition as it is now."""
+        text = self._graph_file_model.model_dump_json(exclude_defaults=True)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+    def write_now(self):
+        """Write the definition at once, whole (a reader sees the old file or the new one)."""
+        if self._save_handle is not None:
+            self._save_handle.cancel()
+            self._save_handle = None
+        self._write_graph(self._take_graph_snapshot())
 
     def update_properties(self, node: BaseNode):
         if self.readonly:
             return
         self._graph_file_model.nodes[node.name].properties = node.properties
+        self._schedule_save()
+
+    def set_hidden(self, hidden: bool):
+        if self.readonly:
+            return
+        self._graph_file_model.hidden = hidden
         self._schedule_save()
 
     def update_graph_properties(self, properties: dict[str, PropertyDataType]):
@@ -203,26 +224,14 @@ class FileNodeGraphPersist(NodeGraphPersist):
 
     def _take_graph_snapshot(self) -> str:
         """Serialize the graph model to a JSON string. Must be called on the asyncio thread."""
-        match self._graph_file_extension:
-            case GraphFileExtension.VJB:
-                return self._graph_file_model.model_dump_json(exclude_defaults=True)
-            case GraphFileExtension.JSON:
-                return self._graph_file_model.model_dump_json(
-                    indent=2, exclude_defaults=True
-                )
+        # An encrypted file is not read by people: no indentation
+        indent = None if self.files.encrypted else 2
+        return self._graph_file_model.model_dump_json(indent=indent, exclude_defaults=True)
 
     def _write_graph(self, snapshot: str):
-        """Write the snapshot string to disk. Runs on the thread pool."""
+        """Write the snapshot whole (a reader sees the old file or the new one). Runs on the thread pool."""
         with self._save_lock:
-            match self._graph_file_extension:
-                case GraphFileExtension.VJB:
-                    path = self._graph_dir_path / "graph.vjb"
-                    with open(path, "wb") as f:
-                        f.write(file_binary_converts.encode(snapshot))
-                case GraphFileExtension.JSON:
-                    path = self._graph_dir_path / "graph.json"
-                    with open(path, "w", encoding="utf-8") as f:
-                        f.write(snapshot)
+            self.files.write_definition(snapshot)
 
     def flush(self):
         """Flush any pending graph save immediately. Called during shutdown."""
@@ -234,21 +243,11 @@ class FileNodeGraphPersist(NodeGraphPersist):
     async def load_editor_model(
         self, editor_name: str, model_name: str
     ) -> file_model.EditorModel | None:
-        return await asyncio.to_thread(self._load_editor_model, editor_name, model_name)
-
-    def _load_editor_model(
-        self, editor_name: str, model_name: str
-    ) -> file_model.EditorModel | None:
-        editor_model_file_path = (
-            self._graph_dir_path / f"editors/{editor_name}/models/{model_name}.json"
-        )
-        if not editor_model_file_path.exists():
-            return {}
+        """The model ({} when it has no file yet); None when its file cannot be read."""
         try:
-            with open(editor_model_file_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            logger.error(f"Failed to load editor model: {editor_model_file_path}")
+            return await asyncio.to_thread(self.files.read_editor_model, editor_name, model_name)
+        except (OSError, ValueError) as e:
+            logger.error(f"Failed to load editor model {editor_name}/{model_name}: {e}")
             return None
 
     async def save_editor_model(
@@ -266,12 +265,7 @@ class FileNodeGraphPersist(NodeGraphPersist):
     def _save_editor_model(
         self, editor_name: str, model_name: str, editor_model: file_model.EditorModel
     ):
-        editor_model_file_path = (
-            self._graph_dir_path / f"editors/{editor_name}/models/{model_name}.json"
-        )
-        editor_model_file_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(editor_model_file_path, "w", encoding="utf-8") as f:
-            json.dump(editor_model, f, indent=2)
+        self.files.write_editor_model(editor_name, model_name, editor_model)
 
 
 class NodeGraph(BaseNodeGraph[FileNodeGraphPersist]):
@@ -298,6 +292,18 @@ class NodeGraph(BaseNodeGraph[FileNodeGraphPersist]):
         if self._persist is not None:
             self._persist.flush()
         super().finalize()
+
+    def close_endpoints(self):
+        """Close the endpoint connections of a graph that stops while the engine runs.
+
+        The clients reconnect to the graph that runs under the name then (its
+        ports may be other ones). 1012: the service is restarting.
+        """
+        sockets, self._active_web_sockets = self._active_web_sockets, ()
+        for websocket in sockets:
+            task = asyncio.ensure_future(_close_quietly(websocket))
+            _CLOSING.add(task)
+            task.add_done_callback(_CLOSING.discard)
 
     def _on_output(self, port: StaticTypeOutputPort, values: list[Any]):
         self._outputs_dispatched = True
@@ -507,74 +513,57 @@ class NodeGraph(BaseNodeGraph[FileNodeGraphPersist]):
     def editor_models(self):
         return self._editor_models
 
+    async def _editor_model(
+        self, editor_name: str, model_name: str, create: bool = False
+    ) -> file_model.EditorModel | None:
+        """The model, loaded on first use and kept; None when its file cannot be read.
+
+        ``create``: a model that cannot be read starts empty (a write replaces
+        it). ValueError for a name that is not a plain file name (it would
+        lead out of the graph's folder).
+        """
+        if not NAME.fullmatch(editor_name) or not NAME.fullmatch(model_name):
+            raise ValueError(f"Not an editor model name: {editor_name}/{model_name}")
+        model_id = f"{editor_name}.{model_name}"
+        editor_model = self._editor_models.get(model_id)
+        if editor_model is None and self._persist is not None:
+            editor_model = await self._persist.load_editor_model(editor_name, model_name)
+        if editor_model is None and create:
+            editor_model = {}
+        if editor_model is not None:
+            self._editor_models[model_id] = editor_model
+        return editor_model
+
+    async def _save_editor_model(self, editor_name: str, model_name: str, editor_model: file_model.EditorModel):
+        if self._persist is not None:
+            await self._persist.save_editor_model(editor_name, model_name, editor_model)
+
     async def get_editor_model_value(
         self, editor_name: str, model_name: str, query: str
     ):
-        model_id = f"{editor_name}.{model_name}"
-        editor_model = self._editor_models.get(model_id)
-
-        if editor_model is None and self._persist is not None:
-            editor_model = await self._persist.load_editor_model(
-                editor_name, model_name
-            )
-
+        editor_model = await self._editor_model(editor_name, model_name)
         if editor_model is None:
             return None
-
-        self._editor_models[model_id] = editor_model
-
-        query_key = query.split(".")
         try:
-            return reduce(lambda d, k: d[k], query_key, editor_model)
+            return reduce(lambda d, k: d[k], query.split("."), editor_model)
         except Exception:
             return None
 
     async def put_editor_model_value(
         self, editor_name: str, model_name: str, query: str, value: Any
     ):
-        model_id = f"{editor_name}.{model_name}"
-        editor_model = self._editor_models.get(model_id)
-
-        if editor_model is None and self._persist is not None:
-            editor_model = await self._persist.load_editor_model(
-                editor_name, model_name
-            )
-
-        if editor_model is None:
-            editor_model = {}
-
-        self._editor_models[model_id] = editor_model
-
+        editor_model = await self._editor_model(editor_name, model_name, create=True)
         query_key = query.split(".")
         try:
-            if len(query_key) == 1:
-                editor_model[query_key[0]] = value
-            else:
-                reduce(lambda d, k: d.setdefault(k, {}), query_key[:-1], editor_model)[
-                    query_key[-1]
-                ] = value
+            reduce(lambda d, k: d.setdefault(k, {}), query_key[:-1], editor_model)[query_key[-1]] = value
         except Exception:
             return
-
-        if self._persist is not None:
-            await self._persist.save_editor_model(editor_name, model_name, editor_model)
+        await self._save_editor_model(editor_name, model_name, editor_model)
 
     async def patch_editor_model_value(
         self, editor_name: str, model_name: str, query: str, value: Any
     ):
-        model_id = f"{editor_name}.{model_name}"
-        editor_model = self._editor_models.get(model_id)
-
-        if editor_model is None and self._persist is not None:
-            editor_model = await self._persist.load_editor_model(
-                editor_name, model_name
-            )
-
-        if editor_model is None:
-            editor_model = {}
-
-        self._editor_models[model_id] = editor_model
-
+        editor_model = await self._editor_model(editor_name, model_name, create=True)
         query_key = query.split(".")
 
         def deep_update(dict_base, other):
@@ -603,30 +592,14 @@ class NodeGraph(BaseNodeGraph[FileNodeGraphPersist]):
                 target_dict[query_key[-1]] = value
         except Exception:
             return
-        if self._persist is not None:
-            await self._persist.save_editor_model(editor_name, model_name, editor_model)
+        await self._save_editor_model(editor_name, model_name, editor_model)
 
     async def delete_editor_model_value(
         self, editor_name: str, model_name: str, query: str
     ):
-        model_id = f"{editor_name}.{model_name}"
-        editor_model = self._editor_models.get(model_id)
-
-        if editor_model is None and self._persist is not None:
-            editor_model = await self._persist.load_editor_model(
-                editor_name, model_name
-            )
-
-        if editor_model is None:
-            editor_model = {}
-
-        self._editor_models[model_id] = editor_model
-
+        editor_model = await self._editor_model(editor_name, model_name, create=True)
         query_key = query.split(".")
-
         reduce(lambda d, k: d.setdefault(k, {}), query_key[:-1], editor_model).pop(
             query_key[-1], None
         )
-
-        if self._persist is not None:
-            await self._persist.save_editor_model(editor_name, model_name, editor_model)
+        await self._save_editor_model(editor_name, model_name, editor_model)

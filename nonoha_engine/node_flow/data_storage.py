@@ -2,6 +2,7 @@ import errno
 import json
 import os
 import pathlib
+from urllib.parse import quote
 import shutil
 import time
 import uuid
@@ -46,18 +47,21 @@ class DataStorage:
             raise PermissionError("Data storage is read-only")
 
     def validate_path(self, file_path: str, *, writable: bool = False) -> pathlib.Path:
+        """The file or folder ``file_path`` names in the data folder; ValueError when it is not in it.
+
+        Paths are separated by "/" only: a backslash is refused on every system
+        (on Windows it would be a separator the part checks do not see). The
+        resolved path must be the folder or below it, compared by path parts,
+        so a sibling such as ``data2`` or a link that leads out is refused.
+        """
         parts = file_path.split("/") if file_path else []
-        if ".." in parts:
+        if "\\" in file_path or "\0" in file_path or ".." in parts or any(p in self.HIDDEN_DIRS for p in parts):
             raise ValueError("Invalid path")
-        if any(p in self.HIDDEN_DIRS for p in parts):
+        if writable and file_path and ("" in parts or parts[-1] == "."):
             raise ValueError("Invalid path")
-        if writable:
-            if any(p == "" for p in parts) and file_path:
-                raise ValueError("Invalid path")
-            if parts and parts[-1] in (".", ".."):
-                raise ValueError("Invalid path")
-        target = (self._data_dir / file_path).resolve()
-        if not str(target).startswith(str(self._data_dir.resolve())):
+        base = self._data_dir.resolve()
+        target = (base / file_path).resolve()
+        if target != base and not target.is_relative_to(base):
             raise ValueError("Invalid path")
         return target
 
@@ -90,7 +94,8 @@ class DataStorage:
             "name": target.name,
             "size": stat.st_size,
             "modified": stat.st_mtime,
-            "download_url": f"/node-flow/graphs/{graph_name}/data/{rel_path}?raw",
+            # As a browser sends it: names with spaces, '#', '?', '%' or other scripts stay one path
+            "download_url": f"/node-flow/graphs/{quote(graph_name, safe='')}/data/{quote(rel_path)}?raw",
         }
 
     def trash_move(self, target: pathlib.Path) -> pathlib.Path:

@@ -18,7 +18,8 @@ from nonoha_core.node import BaseNode, BaseNodeGraph, Edge
 from nonoha_core.port import StaticTypeInputPort, StaticTypeOutputPort
 from nonoha_core.data_type import DataType, PortValueType
 
-from nonoha_engine.node_flow.node import FileNodeGraphPersist, GraphFileExtension
+from nonoha_engine.node_flow.graph_files import GraphFiles
+from nonoha_engine.node_flow.node import FileNodeGraphPersist
 from nonoha_engine.node_flow.models import file_model
 
 
@@ -239,7 +240,7 @@ class TestGraphRoundTrip:
             with tempfile.TemporaryDirectory(suffix=".vng") as tmpdir:
                 graph_model = self._make_graph_model()
                 persist = FileNodeGraphPersist(
-                    graph_model, pathlib.Path(tmpdir), GraphFileExtension.JSON
+                    graph_model, GraphFiles(pathlib.Path(tmpdir), None)
                 )
                 persist._write_graph(persist._take_graph_snapshot())
 
@@ -275,7 +276,7 @@ class TestGraphRoundTrip:
             with tempfile.TemporaryDirectory(suffix=".vng") as tmpdir:
                 graph_model = self._make_graph_model()
                 persist = FileNodeGraphPersist(
-                    graph_model, pathlib.Path(tmpdir), GraphFileExtension.JSON
+                    graph_model, GraphFiles(pathlib.Path(tmpdir), None)
                 )
                 persist._write_graph(persist._take_graph_snapshot())
 
@@ -305,7 +306,7 @@ def test_graph_files_are_utf8_whatever_the_locale(tmp_path):
         edges=[],
     )
     async def save():
-        persist = FileNodeGraphPersist(model, tmp_path, GraphFileExtension.JSON)
+        persist = FileNodeGraphPersist(model, GraphFiles(tmp_path, None))
         persist._write_graph(persist._take_graph_snapshot())
 
     asyncio.run(save())
