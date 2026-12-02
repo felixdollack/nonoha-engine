@@ -90,7 +90,7 @@ def test_an_encrypted_graph_writes_encrypted_files(tmp_path):
             await flow.load_node_flow_from_path(vnf)
             graph = flow.get_graph("main")
             await graph.put_editor_model_value("nonoha-editor", "settings", "nodes.Other", {"x": 2})
-            graph.persist.write_now()
+            await graph.persist.save()
         finally:
             flow.finalize()
 
@@ -160,3 +160,17 @@ def test_a_link_that_leads_out_is_outside(tmp_path):
         pytest.skip("this system does not let the test make a symbolic link")
     with pytest.raises(ValueError):
         DataStorage(data).validate_path("link/secret.txt")
+
+
+def test_a_link_to_a_sibling_with_the_same_prefix_is_outside(tmp_path):
+    """The resolved path starts with the folder's text, but not by a whole part."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (tmp_path / "data2").mkdir()
+    try:
+        (data / "link").symlink_to(tmp_path / "data2", target_is_directory=True)
+    except OSError:
+        pytest.skip("this system does not let the test make a symbolic link")
+    with pytest.raises(ValueError):
+        DataStorage(data).validate_path("link/secret.txt")
+    assert DataStorage(data).validate_path("data2.txt") == data.resolve() / "data2.txt"

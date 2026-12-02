@@ -2,10 +2,12 @@
 
 The operations are the flow's (NodeFlow): the node only asks for them, the
 same as a client of the HTTP API does. An operation asked for inside a
-dispatch runs after that dispatch has ended, so a node can ask for its own
-graph to be replaced or stopped; what became of the operation is in the
-flow's state (each graph's last operation), which the node of the new graph
-sends when it starts.
+dispatch runs after that dispatch has ended, in the flow's turn (the flow
+does one at a time, and stopping waits until the graph has ended), so a
+node can ask for its own graph to be replaced or stopped; what became of
+the operation is in the flow's state (each graph's last operation), which
+the node of the new graph sends when it starts. What one node asks for is
+done, and answered on 'result', in the order it asked.
 
 A node of a visible graph does not reach inside a hidden one (docs:
 "Access"): it does not read, give, start or stop a hidden graph's
@@ -31,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 STR = PortValueType(DataType.String)
 ANY = PortValueType(DataType.Any)
+
+_RUNNING: set[asyncio.Task] = set()  # operations under way (a task needs someone to hold it)
 
 
 def _text(value) -> list:
@@ -61,9 +65,11 @@ class GraphControlNode(BaseNode):
                 "Asks the flow to give a graph a definition, to start or stop a graph, or to "
                 "replace the list of graphs loaded when the engine starts. A definition is "
                 "validated before anything changes; one that does not start is rolled back. "
-                "'result' reports each request; 'flow' is the state of every graph and is sent "
-                "again whenever it changes. A request runs after the dispatch that made it, so "
-                "the node's own graph may be the one that is replaced."
+                "'result' reports each request when it is done, in the order of the requests; "
+                "'flow' is the state of every graph and is sent again after each operation. A "
+                "request runs after the dispatch that made it, so the node's own graph may be "
+                "the one that is replaced. A graph that running graphs refer to is neither "
+                "stopped nor given another definition (409)."
             ),
             category="Graph",
             inputs={
@@ -75,9 +81,9 @@ class GraphControlNode(BaseNode):
                 "refresh": "Any value: send 'flow' again",
             },
             outputs={
-                "flow": "JSON {readonly, loading (the startup list is still being loaded), graphs: [{name, state: running|stopped|failed, startup, error, operation}]}",
+                "flow": "JSON {readonly, loading (the startup list is still being loaded), graphs: [{name, state: running|stopping (its end is waited for)|stopped|failed, startup, error, operation}]}",
                 "definition": "The answer to 'get': JSON {id, name, state, revision, definition}",
-                "result": "JSON {id, operation, graph, ok, status, error?, details?, state?, revision?}",
+                "result": "JSON {id, operation, graph, ok, status, error?, details?, state?, revision?, invalid_edges? (put: [{source, target, why}], the edges that could not be made, kept as invalid edges)}",
             },
         )
 
@@ -102,6 +108,7 @@ class GraphControlNode(BaseNode):
         self.outputs["result"] = self._out_result
         self._loop: asyncio.AbstractEventLoop | None = None
         self._flow = None
+        self._turn = asyncio.Lock()  # this node's requests: one at a time, in the order asked
 
     def _node_flow(self):
         graph = self.parent_graph
@@ -169,40 +176,43 @@ class GraphControlNode(BaseNode):
             self._out_result.dispatch(_text({"id": request.get("id", ""), "operation": operation, "graph": "", "ok": False, "status": 409, "error": "the flow cannot be controlled here"}))
             return
         # After this dispatch has ended: the graph that asks may be the one that changes
-        self._loop.call_soon(self._run, operation, request)
+        task = self._loop.create_task(self._run(operation, request))
+        _RUNNING.add(task)
+        task.add_done_callback(_RUNNING.discard)
 
-    def _run(self, operation: str, request: dict):
-        flow = self._flow
-        if flow is None:
-            return  # the node's graph stopped before its turn
-        graph_name = str(request.get("graph") or "")
-        result = {"id": request.get("id", ""), "operation": operation, "graph": graph_name, "ok": True, "status": 200}
-        try:
-            if operation != "startup":
-                self._require_reach(graph_name)
-            if operation == "put":
-                result.update(flow.put_graph_definition(
-                    graph_name, request.get("definition"),
-                    base_revision=request.get("base_revision"), editor_models=request.get("editor_models"),
-                    validate_only=bool(request.get("validate_only", False)), start=bool(request.get("start", True)),
-                ))
-                result.pop("name", None)
-            elif operation == "start":
-                flow.start_graph(graph_name)
-            elif operation == "stop":
-                flow.stop_graph(graph_name)
-            else:
-                graphs = request.get("graphs")
-                if not isinstance(graphs, list):
-                    raise GraphOperationError(422, "'graphs' must be a list of graph names")
-                flow.set_startup_graphs([str(name) for name in graphs])
-        except GraphOperationError as e:
-            result.update({"ok": False, "status": e.status, "error": e.message, "details": e.details})
-        except Exception as e:
-            logger.exception("%s: %s failed", self.name, operation)
-            result.update({"ok": False, "status": 500, "error": f"{type(e).__name__}: {e}"})
-        if not self.is_active:
-            return  # this node's graph was replaced or stopped: the flow's state holds the outcome
-        self._out_result.dispatch(_text(result))
-        if self.parent_graph is not None:
-            self.parent_graph.flush_outputs()
+    async def _run(self, operation: str, request: dict):
+        async with self._turn:
+            flow = self._flow
+            if flow is None:
+                return  # the node's graph stopped before its turn
+            graph_name = str(request.get("graph") or "")
+            result = {"id": request.get("id", ""), "operation": operation, "graph": graph_name, "ok": True, "status": 200}
+            try:
+                if operation != "startup":
+                    self._require_reach(graph_name)
+                if operation == "put":
+                    result.update(await flow.put_graph_definition(
+                        graph_name, request.get("definition"),
+                        base_revision=request.get("base_revision"), editor_models=request.get("editor_models"),
+                        validate_only=bool(request.get("validate_only", False)), start=bool(request.get("start", True)),
+                    ))
+                    result.pop("name", None)
+                elif operation == "start":
+                    await flow.start_graph(graph_name)
+                elif operation == "stop":
+                    await flow.stop_graph(graph_name)
+                else:
+                    graphs = request.get("graphs")
+                    if not isinstance(graphs, list):
+                        raise GraphOperationError(422, "'graphs' must be a list of graph names")
+                    await flow.set_startup_graphs([str(name) for name in graphs])
+            except GraphOperationError as e:
+                result.update({"ok": False, "status": e.status, "error": e.message, "details": e.details})
+            except Exception as e:
+                logger.exception("%s: %s failed", self.name, operation)
+                result.update({"ok": False, "status": 500, "error": f"{type(e).__name__}: {e}"})
+            if not self.is_active:
+                return  # this node's graph was replaced or stopped: the flow's state holds the outcome
+            self._out_result.dispatch(_text(result))
+            if self.parent_graph is not None:
+                self.parent_graph.flush_outputs()

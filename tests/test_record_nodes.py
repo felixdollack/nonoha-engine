@@ -181,9 +181,16 @@ class TestRecordNodeActivation:
         assert node._save_worker_thread is not None
         assert node._save_worker_thread.is_alive()
 
-        # Finalize without activating — should not hang
+        # Finalize without activating: the worker is told to end, and only
+        # the wait for it joins it (finalize runs on the event loop)
+        worker = node._save_worker_thread
+        joined: list[int] = []
+        join = worker.join
+        worker.join = lambda *args: (joined.append(1), join(*args))[1]
         node.finalize()
-        assert not node._save_worker_thread.is_alive()
+        assert joined == []
+        asyncio.run(node.wait_finalized())
+        assert joined == [1] and not worker.is_alive()
 
 
 class TestRecordNodePreamble:
@@ -538,9 +545,16 @@ class TestRotatingRecordNodeActivation:
         assert node._save_worker_thread is not None
         assert node._save_worker_thread.is_alive()
 
-        # Finalize without activating — should not hang
+        # Finalize without activating: the worker is told to end, and only
+        # the wait for it joins it (finalize runs on the event loop)
+        worker = node._save_worker_thread
+        joined: list[int] = []
+        join = worker.join
+        worker.join = lambda *args: (joined.append(1), join(*args))[1]
         node.finalize()
-        assert not node._save_worker_thread.is_alive()
+        assert joined == []
+        asyncio.run(node.wait_finalized())
+        assert joined == [1] and not worker.is_alive()
 
 
 class TestRecordNodeFormat:

@@ -19,6 +19,7 @@ import threading
 import queue
 import signal
 
+from nonoha_core import environment
 from nonoha_core.node_registry import NodeRegistry
 import nonoha_core.nodes
 import sci_nodes
@@ -40,8 +41,9 @@ from nonoha_core.inspection import PROTOCOL_VERSION as INSPECTOR_PROTOCOL_VERSIO
 
 from .node_flow.inspector_ws import InspectorHost
 from . import env_file
-from .access import Access, AccessError, AccessProtocol, Level, editing_list, resolve_list_path
+from .access import Access, AccessError, Level, editing_list, resolve_list_path
 from .env_settings import EnvSettings
+from .engine_url import ENGINE_URL_NAME, engine_url, parse_external_url, set_in_process
 from .node_flow.catalog import catalog as build_catalog
 from .node_flow.graph_files import GraphCipher, encrypt_flow
 from .plugin_management.plugin_host import PluginHost
@@ -49,7 +51,7 @@ from .request_guard import RequestGuard, is_loopback_bind, is_public_name
 from .runtime_config import RuntimeConfig
 
 
-__version__ = "1.3.0.dev0"
+__version__ = "1.3.0.dev1"
 
 logger = logging.getLogger(__name__)
 
@@ -360,9 +362,6 @@ async def _generate_app(
     # editor) need CORS headers. No cookies or other credentials are used, so
     # "*" without credentials is enough; RequestGuard, added last and thus
     # outermost, has already turned away origins that are not allowed.
-    # Innermost: a browser WebSocket that offered the "nonoha" subprotocol (it carries a
-    # token that way) is accepted with it
-    app.add_middleware(AccessProtocol)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -613,6 +612,15 @@ async def main(runtime_config: RuntimeConfig):
     )
 
     parser.add_argument(
+        "--external-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="The address people open this engine at from elsewhere (e.g. https://engine.example.com), given to nodes as NONOHA_ENGINE_URL (default: this machine's address)",
+        dest="external_url",
+    )
+
+    parser.add_argument(
         "--anonymous-level",
         choices=("none", "use", "full"),
         default=None,
@@ -746,6 +754,14 @@ async def main(runtime_config: RuntimeConfig):
         readonly=args.readonly,
     )
     env_settings.load_into_process()
+    # The address people open the engine at (nodes build links from it). With
+    # --port 0 the port is known only once the server listens: set then.
+    try:
+        external_url = parse_external_url(args.external_url) if args.external_url else None
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    if args.port:
+        set_in_process(engine_url(external_url, args.host, args.port))
 
     node_registry = NodeRegistry()
     cipher = GraphCipher(runtime_config.graph_key) if runtime_config.graph_key else None
@@ -846,6 +862,8 @@ async def main(runtime_config: RuntimeConfig):
         if server.servers and server.servers[0].sockets:
             actual_port = server.servers[0].sockets[0].getsockname()[1]
 
+        if not args.port:
+            environment.update({ENGINE_URL_NAME: engine_url(external_url, args.host, actual_port)})
         server_uri = f"{args.host}:{actual_port}"
         # Use 127.0.0.1 for inspector when binding to all interfaces (0.0.0.0)
         inspector_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
@@ -870,6 +888,13 @@ async def main(runtime_config: RuntimeConfig):
                 f"Custom App:\n"
                 f"  • http://{inspector_uri}/app\n"
                 if has_app_html
+                else ""
+            )
+            + (
+                f"─────────────────────────────────────────────\n"
+                f"From elsewhere:\n"
+                f"  • {external_url}" + ("/app" if has_app_html else "") + "\n"
+                if external_url
                 else ""
             )
             + f"─────────────────────────────────────────────\n"
@@ -921,7 +946,9 @@ async def main(runtime_config: RuntimeConfig):
         logging.info("Exiting main(). See you ;)")
         logging.info("Finalizing... please wait.")
 
-        node_flow_instance.finalize()
+        # In the flow's turn (an operation under way is done first); the graphs
+        # have ended then: definitions on disk, files closed, child processes gone
+        await node_flow_instance.shut_down()
         await plugin_host.finalize()
         access.close()
         logging.info("Finishing... please wait")

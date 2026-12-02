@@ -343,6 +343,7 @@ def test_port_values_send_presents_the_token_its_environment_value_names(engine)
             "url": f"ws://127.0.0.1:{engine['port']}/node-flow/graphs/main/endpoint/ws",
             "target_port": "x", "auto_reconnect": False, "token_env": token_env,
         })
+        node._do_activate()  # a node connects while it runs
         try:
             for _ in range(200):
                 await asyncio.sleep(0.05)
@@ -352,7 +353,8 @@ def test_port_values_send_presents_the_token_its_environment_value_names(engine)
                     return False
             return False
         finally:
-            node.finalize()
+            node._do_finalize()
+            await node.wait_finalized()
 
     async def run():
         assert node_doc_env("ENGINE_TOKEN") == ["ENGINE_TOKEN"]  # declared: hosts list it to be set
@@ -366,6 +368,56 @@ def test_port_values_send_presents_the_token_its_environment_value_names(engine)
         return [env.name for env in PortValuesSendNode.describe({"token_env": name}).env]
 
     asyncio.run(run())
+
+
+def test_port_values_send_has_a_connection_only_while_it_runs():
+    """A node that is built makes none (a definition is also built only to see
+    whether it builds), and one that ends leaves no connection task behind."""
+    from nonoha_engine.node_flow.nodes.graph_nodes import PortValuesSendNode
+
+    properties = {"url": "ws://127.0.0.1:9/nowhere", "target_port": "x"}
+
+    async def run():
+        tasks = len(asyncio.all_tasks())
+        built = PortValuesSendNode("built")
+        built.set_properties(properties)
+        started = len(asyncio.all_tasks()) - tasks  # nothing is set going, not even to find out
+        await asyncio.sleep(0.05)
+        only_built = (built._connection_task, started)
+        built._do_finalize()
+        await built.wait_finalized()
+
+        node = PortValuesSendNode("send")
+        node.set_properties(properties)
+        node._do_activate()
+        node._do_finalize()  # while its connection is being started
+        await node.wait_finalized()
+        await asyncio.sleep(0.05)
+        return only_built, (node._connection_task, node._websocket, len(asyncio.all_tasks()) - tasks)
+
+    only_built, ended = asyncio.run(run())
+    assert only_built == (None, 0)
+    assert ended == (None, None, 0)
+
+
+def test_port_values_send_is_told_to_end_its_connection_by_finalize_alone():
+    """(A host that does not wait for a node's end still has the connection ended.)"""
+    from nonoha_engine.node_flow.nodes.graph_nodes import PortValuesSendNode
+
+    async def run():
+        node = PortValuesSendNode("send")
+        node.set_properties({"url": "ws://127.0.0.1:9/nowhere", "target_port": "x", "auto_reconnect": True})
+        node._do_activate()
+        for _ in range(100):
+            if node._connection_task is not None:
+                break
+            await asyncio.sleep(0.01)
+        task = node._connection_task
+        node._do_finalize()
+        await asyncio.sleep(0.05)
+        return task.cancelled() or task.done()
+
+    assert asyncio.run(run()) is True
 
 
 def test_graph_control_in_a_visible_graph_does_not_read_a_hidden_one(tmp_path):
@@ -396,7 +448,21 @@ def test_graph_control_in_a_visible_graph_does_not_read_a_hidden_one(tmp_path):
                 answers[graph_name] = got[-1]
             assert answers["panel"]["ok"] is False and answers["panel"]["status"] == 403
             assert answers["backstage"]["definition"]["hidden"] is True  # a hidden graph's node may
+
+            # Nor does it stop, start or replace one
+            panel = flow.get_graph("panel").get_node("Control")
+            refused = []
+            panel.outputs["result"].subscribe(3, lambda values: refused.append(json.loads(str(values[0][-1]))))
+            panel.inputs["stop"].dispatch([np.array(["core"])])
+            panel.inputs["start"].dispatch([np.array(["core"])])
+            panel.inputs["put"].dispatch([np.array([json.dumps({"graph": "core", "definition": CONTROL})])])
+            for _ in range(100):
+                if len(refused) == 3:
+                    break
+                await asyncio.sleep(0.01)
+            assert [(r["operation"], r["status"]) for r in refused] == [("stop", 403), ("start", 403), ("put", 403)]
+            assert flow.get_graph("core") is not None
         finally:
-            flow.finalize()
+            await flow.shut_down()
 
     asyncio.run(run())

@@ -40,8 +40,11 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from fastapi import HTTPException, WebSocketException
-from starlette.requests import HTTPConnection
+from fastapi import APIRouter, Depends, HTTPException, WebSocketException
+from fastapi.routing import APIRoute
+from starlette.requests import HTTPConnection, Request
+from starlette.responses import Response
+from starlette.websockets import WebSocket
 
 from . import env_file
 from .files import replace_file
@@ -336,6 +339,8 @@ class Access:
         return Client(record.level, record)
 
     def client_of(self, connection: HTTPConnection) -> Client:
+        if self.anonymous_level is Level.FULL:
+            return _FULL  # (no token is looked at, so none is looked for)
         return self.client(presented_token(connection.scope))
 
     def _touch(self, record: TokenRecord):
@@ -502,41 +507,28 @@ def presented_token(scope: dict) -> str | None:
     return None
 
 
-class AccessProtocol:
-    """ASGI middleware: a browser WebSocket that offered ``nonoha`` is accepted with it.
+async def accept_websocket(websocket: WebSocket):
+    """Accept a WebSocket, with the ``nonoha`` subprotocol when it offered it.
 
     A browser drops a connection whose offered subprotocols the server does
-    not answer; the routes accept without naming one.
+    not answer. Every WebSocket of the API is accepted here.
     """
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "websocket" or SUBPROTOCOL not in offered_subprotocols(scope):
-            await self.app(scope, receive, send)
-            return
-
-        async def send_with_protocol(message):
-            if message["type"] == "websocket.accept" and not message.get("subprotocol"):
-                message = {**message, "subprotocol": SUBPROTOCOL}
-            await send(message)
-
-        await self.app(scope, receive, send_with_protocol)
+    offered = SUBPROTOCOL in offered_subprotocols(websocket.scope)
+    await websocket.accept(subprotocol=SUBPROTOCOL if offered else None)
 
 
 # -- the check of every route ----------------------------------------------------------
 
 
 def route_check(access: Access, is_visible: Callable[[str], bool], levels: dict[tuple[str, str], Level]):
-    """A FastAPI dependency for every route of the API: the level the route needs, and hidden graphs.
+    """The check of every route of the API: the level the route needs, and hidden graphs.
 
     ``levels``: (method, route path) -> level; "WS" for WebSocket routes. A
     route that is not in it needs ``full``. Runs after routing, so the
-    route is not matched twice.
+    route is not matched twice (``checked_router`` puts it on every route).
     """
 
-    async def check(connection: HTTPConnection):
+    def check(connection: HTTPConnection):
         client = access.client_of(connection)
         connection.state.client = client
         if client.level is Level.FULL:
@@ -557,6 +549,36 @@ def route_check(access: Access, is_visible: Callable[[str], bool], levels: dict[
             _refuse(connection, 403, "hidden", "This graph is hidden")
 
     return check
+
+
+def checked_router(check: Callable[[HTTPConnection], None], **router_args) -> APIRouter:
+    """An APIRouter whose every route runs ``check`` first: an HTTP route
+    before its handler, a WebSocket route once, as it connects (a dependency
+    of the route, which an app that includes the router keeps).
+
+    Not a dependency of every route: FastAPI would solve it on every request.
+    """
+
+    class CheckedRoute(APIRoute):
+        def get_route_handler(self):
+            handler = super().get_route_handler()
+
+            async def checked(request: Request) -> Response:
+                check(request)
+                return await handler(request)
+
+            return checked
+
+    async def check_connection(websocket: WebSocket):
+        check(websocket)
+
+    class CheckedRouter(APIRouter):
+        def add_api_websocket_route(self, path, endpoint, name=None, *, dependencies=None):
+            super().add_api_websocket_route(
+                path, endpoint, name, dependencies=[Depends(check_connection), *(dependencies or ())]
+            )
+
+    return CheckedRouter(route_class=CheckedRoute, **router_args)
 
 
 def _refuse(connection: HTTPConnection, status: int, reason: str, message: str, authenticate: str | None = None):

@@ -100,6 +100,8 @@ Options:
   --allow-host NAME     Accept this Host name (tunnels, VPN or company DNS names). Repeatable
   --allow-origin ORIGIN Accept requests from pages at this origin (e.g. https://dash.example.com). Repeatable
   --env-file PATH       The .env file with this deployment's environment values
+  --external-url URL    The address people open this engine at from elsewhere (a remote access
+                        bridge, a reverse proxy, a LAN name), given to nodes as NONOHA_ENGINE_URL
   --access-file PATH    The token list (who may use the engine; see AGENTS.md "Access")
   --anonymous-level L   What a client without a token may do: none, use or full (never more than the program allows)
   --log-level LEVEL     Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)

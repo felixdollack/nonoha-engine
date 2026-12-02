@@ -274,6 +274,14 @@ class MyApiNode(BaseNode):
   Otherwise there is no `.env`. A file that cannot be read (not UTF-8, a
   folder) is reported and left untouched; the engine starts without it.
   `--readonly` never changes it.
+- **`NONOHA_ENGINE_URL`** is the engine's own value: the address people
+  open this engine at, for nodes that send links to its pages (a notice, a
+  message, an app's help: `f"{url}/app/..."`). It is `--external-url` when
+  the launcher gives one (nonoha Hub passes its remote access address; a
+  reverse proxy or LAN name: pass it yourself), otherwise this machine's
+  address (`http://127.0.0.1:<port>`; with `--port 0` it is set once the
+  server listens). It overrides the OS environment and `.env`. A sealed
+  build's app has no such option: its links are this machine's address.
 - Names that steer processes or libraries (`PATH`, `*_PROXY`, `PYTHON*`,
   `SSL_*`, `NONOHA_*`, ...) cannot be written by clients; libraries' own
   settings (proxy, certificates, `OMP_NUM_THREADS`) belong in the OS
@@ -362,8 +370,8 @@ To give a customer ports but not the design, split it in two graphs:
 1. The design (nodes and wiring) goes into a hidden graph with input and
    output ports.
 2. A thin visible graph holds a `GraphProxy` of it and wires the proxy to its
-   own ports. The proxy passes its latest input values when the target
-   loads, so the order the graphs load in does not matter.
+   own ports. Both graphs are on the startup list; the engine loads the
+   hidden one first, whatever order the list names them in.
 3. Editor nodes (inputs, displays) connect to the visible graph's own ports,
    never to the proxy directly: a client below `full` sees the read-only view,
    which draws the ports and the editor nodes on them, not the engine nodes.
@@ -486,6 +494,31 @@ class CounterNode(BaseNode):
             self._task = None
 ```
 
+### A Node Whose End Takes Time (finalize / wait_finalized)
+
+`finalize()` runs on the event loop and must not wait there: not for a
+thread, a child process, a device or the network. It tells them to stop.
+A node whose release takes time also writes `wait_finalized()`, which
+returns when the release is done (the same pair as asyncio's `close()` and
+`wait_closed()`):
+
+```python
+    def finalize(self):
+        self._quit.set()                      # tell the worker to end
+
+    async def wait_finalized(self):
+        if self._thread is not None:          # wait off the event loop
+            await asyncio.to_thread(self._thread.join)
+```
+
+The engine awaits `wait_finalized()` after `finalize()` whenever it stops a
+graph or removes a node, and starts nothing before it has returned: the
+device, file or port the node held is free for the next node that takes it.
+The end must come by itself (a child that does not leave is killed by the
+node after its own timeout): the engine gives a graph 60 seconds and then
+fails the operation. A node with nothing to wait for writes no
+`wait_finalized()`.
+
 ### set_properties with Port Replacement
 
 When properties change port types, replace ports atomically:
@@ -605,11 +638,34 @@ The graph (`app.vng`) must define input/output ports in `graph.json`:
 ```
 
 If the app needs data from another graph, use GraphProxy nodes. A GraphProxy
-resolves its target by name within the same flow (the loaded `.vnf`), via the
-graph's `parent_flow`. The target may be listed before or after the
-referencing graph in `flow.json`, and may be stopped, started or replaced
-while the engine runs: the proxy keeps its ports and edges while the target is
-away and binds to the graph that runs under the name then. GraphProxy,
+refers to its target by name within the same flow (the loaded `.vnf`) and is
+the connection between the two graphs: closed while its graph is built, open
+while its graph runs. When it opens, each of its ports passes the latest
+value of its source once, the inputs first and then the outputs, each in the
+target's order; from then on values pass at once.
+
+A graph runs only while the graphs it refers to run, and those are not
+exchanged under it:
+
+- `flow.json` lists the graphs in the order they start: a graph after the
+  graphs it refers to. A graph listed before a graph it refers to, or whose
+  target is not on the list, does not load when the engine starts (the
+  error names the graph it refers to).
+- A graph's references are what its nodes refer to now (a proxy's
+  `graph_name`). A name that reaches the proxy as a value (its `@graph_name`
+  port) is a reference from the moment it arrives: the graph named must run
+  by then.
+- A graph whose target does not run is not started (422), and a graph that
+  running graphs refer to is neither stopped nor given another definition
+  (409: stop the graphs that refer to it first). A graph cannot refer to
+  itself or in a circle.
+- The target's nodes, edges and ports can be changed one by one while both
+  run. The proxy's ports follow the target's; an edge at a port the target
+  no longer has stays in the referring graph as an invalid edge and delivers
+  again when a port of that name is back. What is done to the target never
+  rewrites the graph that refers to it (its edges, its dispatch flags).
+
+GraphProxy,
 GraphLoaded and GraphPropertiesChanged are implemented in `nonoha-core`
 (`nonoha_core/nodes/graph_nodes.py`) and registered by core's
 `register_nodes()`; the WebSocket-based PortValuesSend node and GraphControl
@@ -628,16 +684,24 @@ Engine Runs"); edit the files directly only while the engine is stopped.
   the definition, `PUT` it back with `base_revision`. It is validated before
   anything changes, and rolled back when it does not start. A 409 means
   someone else (the person at the editor) changed the graph meanwhile: read
-  it again and redo your change on top of theirs.
+  it again and redo your change on top of theirs. An edge that cannot be made
+  does not refuse the definition (it is kept as an invalid edge, as at a
+  load): read `invalid_edges` in the answer, and check with `validate_only`
+  first when the edges you add must deliver.
 - `POST …/start`, `POST …/stop`, and `PUT /node-flow/flow/startup` for the
   list of graphs loaded at start. `GET /node-flow/flow` shows every graph.
+- These operations (and adding or removing a node) are done one at a time,
+  in the order asked. Stopping answers when the graph has ended; meanwhile
+  its state is `stopping` and the other graphs run. The engine's shutdown
+  takes its turn as well: nothing goes on, or starts, after it.
 - New node types need a restart: plugin code is loaded when the engine
   starts.
 
 A node must not touch the outside in `__init__` or `set_properties` (open a
 device, bind a port, start a connection): a definition is built to validate
-it while the present graph still runs. Acquire in `activate()`, release in
-`finalize()`.
+it while the present graph still runs. Acquire in `activate()`; in
+`finalize()` tell what was acquired to stop, and wait for its end in
+`wait_finalized()` ("A Node Whose End Takes Time").
 
 ## Graph Editor Settings (Node Layout)
 
@@ -687,11 +751,27 @@ and route long edges through waypoints.
 ## Node Lifecycle
 
 ```
-__init__()  →  [added to graph]  →  activate()  →  [running]  →  finalize()
-  │                                      │                            │
-  │ Define ports, properties             │ Get event loop,            │ Cancel tasks,
-  │ Subscribe callbacks                  │ start tasks,               │ close connections
-  │ NO side effects                      │ open connections           │ No super() needed
+__init__()  →  [added to graph]  →  activate()  →  [running]  →  finalize()  →  wait_finalized()
+  │                                      │                            │                │
+  │ Define ports, properties             │ Get event loop,            │ Cancel tasks,  │ (async, optional)
+  │ Subscribe callbacks                  │ start tasks,               │ tell threads   │ Return when what
+  │ NO side effects                      │ open connections           │ to stop. Does  │ was told to stop
+  │                                      │                            │ NOT wait       │ has ended
+```
+
+### One Base Class, and Interfaces Beside It
+
+A node class takes its behavior from one base class (`BaseNode`). Beside
+it, it may implement interfaces: classes that are an `ABC` with abstract
+methods only (no state, no behavior), such as `GraphReferrer` (a node that
+refers to other graphs: the flow asks it which). Do not take behavior from
+two bases. What a node uses to do its work is a member, not a base class.
+Interfaces are named for the role, without a prefix (`GraphReferrer`, as
+`Iterable` or `Loader` in Python's standard library).
+
+```python
+class GraphProxyNode(BaseNode, GraphReferrer):   # is a BaseNode; implements GraphReferrer
+    ...
 ```
 
 ## REST API Quick Reference

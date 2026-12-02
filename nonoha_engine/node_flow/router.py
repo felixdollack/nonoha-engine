@@ -2,13 +2,13 @@ import asyncio
 import errno
 import logging
 from typing import Any
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, UploadFile, WebSocket
+from fastapi import Body, HTTPException, Request, Response, UploadFile, WebSocket
 from fastapi.responses import JSONResponse
 from starlette.responses import FileResponse
 import traceback
 
 from .. import env_file
-from ..access import Access, AccessError, Client, Level, route_check
+from ..access import Access, AccessError, Client, Level, checked_router, route_check
 from ..env_settings import EnvSettingError, EnvSettings, declared_env
 from .catalog import catalog
 from .inspector_ws import InspectorHost
@@ -120,7 +120,7 @@ def generate_router(
         inspector_host = InspectorHost(node_flow, enabled=False)
     if access is None:
         access = Access(None)
-    router = APIRouter(prefix=_P, dependencies=[Depends(route_check(access, node_flow.is_visible, ROUTE_LEVELS))])
+    router = checked_router(route_check(access, node_flow.is_visible, ROUTE_LEVELS), prefix=_P)
 
     @router.get("/capabilities")
     async def get_capabilities() -> dict:
@@ -255,7 +255,7 @@ def generate_router(
 
     @router.get("/flow")
     async def get_flow(request: Request) -> dict:
-        """Every graph of the flow: running, stopped or failed, and whether it is on the startup list.
+        """Every graph of the flow: running, stopping, stopped or failed, and whether it is on the startup list.
 
         Below full: the visible graphs only, without errors and operations (they name nodes).
         """
@@ -284,7 +284,7 @@ def generate_router(
     async def put_flow_startup(graphs: list[str] = Body(..., embed=True)) -> dict:
         """Replace the list of graphs loaded when the engine starts. What runs now does not change."""
         try:
-            node_flow.set_startup_graphs(graphs)
+            await node_flow.set_startup_graphs(graphs)
         except GraphOperationError as e:
             raise _refuse(e) from None
         return node_flow.status()
@@ -311,7 +311,7 @@ def generate_router(
         ``base_revision``: the revision the definition was made from.
         """
         try:
-            return node_flow.put_graph_definition(
+            return await node_flow.put_graph_definition(
                 graph_name, definition, base_revision=base_revision, editor_models=editor_models,
                 validate_only=validate_only, start=start,
             )
@@ -321,7 +321,7 @@ def generate_router(
     @router.post("/graphs/{graph_name}/start")
     async def post_graphs_graph_start(graph_name: str) -> dict:
         try:
-            node_flow.start_graph(graph_name)
+            await node_flow.start_graph(graph_name)
         except GraphOperationError as e:
             raise _refuse(e) from None
         return node_flow.status()
@@ -329,7 +329,7 @@ def generate_router(
     @router.post("/graphs/{graph_name}/stop")
     async def post_graphs_graph_stop(graph_name: str) -> dict:
         try:
-            node_flow.stop_graph(graph_name)
+            await node_flow.stop_graph(graph_name)
         except GraphOperationError as e:
             raise _refuse(e) from None
         return node_flow.status()
@@ -346,33 +346,12 @@ def generate_router(
     async def post_graphs_graph_nodes(
         graph_name: str, request: protocol_model.CreateNodeRequest
     ) -> protocol_model.NodeModel:
-        graph = node_flow.get_graph(graph_name)
-        if graph is None:
-            raise HTTPException(status_code=404, detail="Graph not found")
-
-        definition = node_flow.node_registry.node_definitions.get(request.type)
-        if definition is None:
-            raise HTTPException(status_code=404, detail="Node type not found")
-
-        node_name = request.preferred_name
-        if node_name is not None and graph.get_node(node_name) is not None:
-            node_name = f"{request.preferred_name}_{graph.max_node_id + 1}"
-
-        if node_name is None:
-            node_name = f"{request.type}_{graph.max_node_id + 1}"
-
-        node = definition.factory(node_name)
-
-        graph.add_node(node)
-        if request.properties is not None:
-            node.set_properties(request.properties)
-
-        node._do_activate()
-
-        # Configuration contract: set_properties/activate may make nodes
-        # emit; the caller commits once after the batch (see
-        # BaseNodeGraph.flush_outputs).
-        graph.flush_outputs()
+        try:
+            node = await node_flow.add_node(
+                graph_name, request.type, request.preferred_name, request.properties
+            )
+        except GraphOperationError as e:
+            raise HTTPException(status_code=e.status, detail=e.message) from None
 
         return protocol_model.NodeModel(
             name=node.name,
@@ -470,15 +449,10 @@ def generate_router(
 
     @router.delete("/graphs/{graph_name}/nodes/{node_name}")
     async def delete_graphs_graph_nodes_node(graph_name: str, node_name: str):
-        graph = node_flow.get_graph(graph_name)
-        if graph is None:
-            raise HTTPException(status_code=404, detail="Graph not found")
-
-        node = graph.get_node(node_name)
-        if node is None:
-            raise HTTPException(status_code=404, detail="Node not found")
-
-        graph.remove_node(node_name)
+        try:
+            await node_flow.remove_node(graph_name, node_name)
+        except GraphOperationError as e:
+            raise HTTPException(status_code=e.status, detail=e.message) from None
 
     @router.get("/graphs/{graph_name}/nodes/{node_name}/properties")
     async def get_graphs_graph_nodes_node_properties(

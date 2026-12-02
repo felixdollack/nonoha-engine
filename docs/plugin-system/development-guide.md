@@ -597,6 +597,20 @@ def finalize(self):
         self._task.cancel()
 ```
 
+#### Issue: The engine stalls while a graph is stopped
+**Cause**: `finalize()` waits (joins a thread, waits for a child process).
+It runs on the event loop, so every graph waits with it.
+**Solution**: Tell the worker to stop in `finalize()` and wait for its end
+in `wait_finalized()`, off the event loop:
+```python
+def finalize(self):
+    self._quit.set()
+
+async def wait_finalized(self):
+    if self._thread is not None:
+        await asyncio.to_thread(self._thread.join)
+```
+
 ### Performance Optimization
 
 1. **Use NumPy operations** instead of Python loops

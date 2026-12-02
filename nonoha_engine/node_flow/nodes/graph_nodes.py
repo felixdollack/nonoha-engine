@@ -162,6 +162,8 @@ class PortValuesSendNode(BaseNode):
 
         async def start_connection():
             await self._ensure_disconnected()
+            if not self.is_active:
+                return  # finalized meanwhile: a node that does not run has no connection
 
             # Capture current parameters
             url = self._url
@@ -387,8 +389,9 @@ class PortValuesSendNode(BaseNode):
         if trigger_reconnect_event:
             self._reconnect_event.set()
 
-        # Handle reconnection if needed
-        if reconnect_needed:
+        # Handle reconnection if needed. Only a node that runs has a
+        # connection: one that is built gets it in activate()
+        if reconnect_needed and self.is_active:
             self._request_connect()
         elif "target_port" in properties:
             # Only target_port changed, update without reconnecting
@@ -397,8 +400,14 @@ class PortValuesSendNode(BaseNode):
         if self.parent_graph:
             self.parent_graph.notify_node_updated(self)
 
+    def activate(self):
+        self._request_connect()
+
     def finalize(self):
         """Clean up when node is removed."""
         if self._connection_task and not self._connection_task.done():
             self._connection_task.cancel()
-            self._connection_task = None
+
+    async def wait_finalized(self):
+        """The connection is closed."""
+        await self._ensure_disconnected()

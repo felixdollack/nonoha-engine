@@ -51,8 +51,10 @@ class DataStorage:
 
         Paths are separated by "/" only: a backslash is refused on every system
         (on Windows it would be a separator the part checks do not see). The
-        resolved path must be the folder or below it, compared by path parts,
-        so a sibling such as ``data2`` or a link that leads out is refused.
+        resolved path must be the folder or below it by whole parts (the
+        folder's text and a separator), so a sibling such as ``data2`` or a
+        link that leads out is refused. Both are resolved the same way, so
+        the folder's part of the target is written as the folder is.
         """
         parts = file_path.split("/") if file_path else []
         if "\\" in file_path or "\0" in file_path or ".." in parts or any(p in self.HIDDEN_DIRS for p in parts):
@@ -61,7 +63,9 @@ class DataStorage:
             raise ValueError("Invalid path")
         base = self._data_dir.resolve()
         target = (base / file_path).resolve()
-        if target != base and not target.is_relative_to(base):
+        folder = str(base)
+        resolved = str(target)
+        if resolved != folder and not resolved.startswith(folder.rstrip(os.sep) + os.sep):
             raise ValueError("Invalid path")
         return target
 

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import pathlib
+import time
 
 import numpy as np
 
@@ -66,9 +67,12 @@ def collect(graph, port):
     return got
 
 
-async def settle():
-    for _ in range(3):
-        await asyncio.sleep(0)
+async def until(condition):
+    """Wait for what a GraphControl node asked for: its operations are done in the flow's turn."""
+    deadline = time.monotonic() + 10.0
+    while not condition():
+        assert time.monotonic() < deadline, "what was asked for did not end"
+        await asyncio.sleep(0.01)
 
 
 def test_a_node_asks_the_flow_and_hears_what_became_of_it(tmp_path):
@@ -90,7 +94,7 @@ def test_a_node_asks_the_flow_and_hears_what_became_of_it(tmp_path):
 
         send("stop", "source")
         assert flow.get_graph("source") is not None  # not inside the dispatch that asked
-        await settle()
+        await until(lambda: len(results) == 1)
         assert flow.get_graph("source") is None
         send("start", {"graph": "source", "id": "r2"})
         send("start", {"graph": "source", "id": "r3"})  # already running by then
@@ -98,7 +102,7 @@ def test_a_node_asks_the_flow_and_hears_what_became_of_it(tmp_path):
         send("put", {"graph": "source", "definition": {**SOURCE, "nodes": {"X": {"type": "NoSuchNode", "properties": {}}}}, "id": "r5"})
         send("startup", {"graphs": ["control"], "id": "r6"})
         send("startup", "not a list")
-        await settle()
+        await until(lambda: len(results) == 7)
         listed = json.loads((vnf / "flow.json").read_text())
         nodes = list(flow.get_graph("source").nodes)
         flow.finalize()
@@ -121,17 +125,21 @@ def test_a_node_may_replace_its_own_graph(tmp_path):
         flow = make_flow()
         await flow.load_node_flow_from_path(vnf)
         first = flow.get_graph("control")
+        said_by_the_old_one = []
+        first.get_node("Control").outputs["result"].subscribe(7, lambda values: said_by_the_old_one.append(str(values[0][0])))
         renamed = json.loads(json.dumps(CONTROL).replace('"Control"', '"Control2"').replace("Control.", "Control2."))
         first.inputs["put"].dispatch(text({"graph": "control", "definition": renamed, "base_revision": flow.revision_of("control"), "id": "self"}))
-        await settle()
+        await until(lambda: flow.get_graph("control") not in (None, first))
         second = flow.get_graph("control")
         # The new graph's node says what became of the operation when it starts
         told = json.loads(str(second.outputs["flow"].current_values[0][0]))
+        await asyncio.sleep(0.05)
         flow.finalize()
-        return first is not second, list(second.nodes), told["graphs"][0]["operation"]
+        return first is not second, list(second.nodes), told["graphs"][0]["operation"], said_by_the_old_one
 
-    replaced, nodes, operation = asyncio.run(go())
+    replaced, nodes, operation, said_by_the_old_one = asyncio.run(go())
     assert replaced and nodes == ["Control2"]
+    assert said_by_the_old_one == []  # the node that asked is gone: the flow's state holds the outcome
     assert operation["operation"] == "put" and operation["ok"] is True
 
 

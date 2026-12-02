@@ -1,14 +1,13 @@
 import asyncio
 from enum import Enum
 from functools import reduce
-import hashlib
 import struct
-import threading
 from typing import Any
 from fastapi import WebSocket, WebSocketDisconnect
 import numpy as np
 import logging
 
+from ..access import accept_websocket
 from .data_storage import DataStorage
 from .graph_files import NAME, GraphFiles
 
@@ -73,8 +72,9 @@ class FileNodeGraphPersist(NodeGraphPersist):
         self._graph_file_model = graph_file_model
         self.files = files
         self.readonly = False
-        self._save_handle: asyncio.TimerHandle | None = None
-        self._save_lock = threading.Lock()
+        self._save_handle: asyncio.TimerHandle | None = None  # a save held back (debounce)
+        self._save_task: asyncio.Task | None = None  # the latest write: the next one goes after it
+        self._save_error: Exception | None = None  # why the latest write failed: the definition is not on disk as it is
         self._loop = asyncio.get_running_loop()
         self._editor_save_locks: dict[str, asyncio.Lock] = {}
 
@@ -87,17 +87,50 @@ class FileNodeGraphPersist(NodeGraphPersist):
         """The definition as it is now (what the next save writes)."""
         return self._graph_file_model
 
-    def revision(self) -> str:
-        """A digest of the definition as it is now."""
-        text = self._graph_file_model.model_dump_json(exclude_defaults=True)
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-    def write_now(self):
-        """Write the definition at once, whole (a reader sees the old file or the new one)."""
+    async def save(self):
+        """Write the definition as it is now and return when it is on disk
+        (whole: a reader sees the old file or the new one). Raises what the
+        write raised."""
         if self._save_handle is not None:
             self._save_handle.cancel()
             self._save_handle = None
-        self._write_graph(self._take_graph_snapshot())
+        self._start_save()
+        await self._wait_written()
+
+    async def wait_saved(self):
+        """Return when the definition is on disk as it is now: a save that
+        was held back is written, a write under way has ended, and one that
+        failed is made again. Raises what that write raised."""
+        if self._save_handle is not None or self._save_error is not None:
+            if self._save_handle is not None:
+                self._save_handle.cancel()
+                self._save_handle = None
+            self._start_save()
+        await self._wait_written()
+
+    async def _wait_written(self):
+        if self._save_task is not None:
+            # (Who waits may be cancelled: the write goes on, and the next one after it)
+            await asyncio.shield(self._save_task)
+        if self._save_error is not None:
+            raise self._save_error
+
+    def close(self):
+        """The graph has ended: no change is taken any more (as when the
+        engine is read-only). What was changed up to here is still written:
+        ``wait_closed`` waits for it."""
+        self.readonly = True
+
+    async def wait_closed(self):
+        """Return when all that was to be written is on disk: the definition
+        as it was last, and the editor models on their way. Raises what the
+        definition's write raised."""
+        try:
+            await self.wait_saved()
+        finally:
+            for lock in list(self._editor_save_locks.values()):
+                async with lock:
+                    pass
 
     def update_properties(self, node: BaseNode):
         if self.readonly:
@@ -152,7 +185,18 @@ class FileNodeGraphPersist(NodeGraphPersist):
     def update_node(self, node: BaseNode):
         if self.readonly:
             return
-        self._graph_file_model.nodes[node.name] = self._build_node_model(node)
+        node_model = self._build_node_model(node)
+        # And what the graph keeps for input ports the node does not have: the
+        # definition stays as it is while such a port is away
+        name = node.name
+        graph = node.parent_graph
+        if graph is not None and graph.missing_input_flags:
+            missing = graph.missing_input_flags.get(name)
+            if missing:
+                for port_name, flags in missing.items():
+                    if port_name not in node.inputs:
+                        node_model.inputs[port_name] = file_model.NodeInputPortModel(dispatch_flags=list(flags))
+        self._graph_file_model.nodes[name] = node_model
         self._schedule_save()
 
     def update_edges(self, edges: dict[tuple[str, str], Edge]):
@@ -217,28 +261,35 @@ class FileNodeGraphPersist(NodeGraphPersist):
         )
 
     def _snapshot_and_save(self):
-        """Timer callback. Takes a snapshot on the asyncio thread, then dispatches file I/O to the thread pool."""
+        """Timer callback."""
         self._save_handle = None
+        self._start_save()
+
+    def _start_save(self):
+        """Take a snapshot on the asyncio thread and hand the file I/O to the
+        thread pool, after the writes started before (a later snapshot never
+        lands before an earlier one)."""
         snapshot = self._take_graph_snapshot()
-        asyncio.create_task(asyncio.to_thread(self._write_graph, snapshot))
+        self._save_task = asyncio.create_task(self._save_after(self._save_task, snapshot))
+
+    async def _save_after(self, earlier: asyncio.Task | None, snapshot: str):
+        if earlier is not None:
+            await asyncio.wait([earlier])  # however it ended
+        try:
+            await asyncio.to_thread(self.files.write_definition, snapshot)
+        except Exception as e:
+            # Said here (nobody may wait for this write) and kept: who waits
+            # for the definition to be on disk hears it, and writes again
+            logger.error(f"Failed to save the graph definition {self.files.definition_path}: {e}")
+            self._save_error = e
+        else:
+            self._save_error = None
 
     def _take_graph_snapshot(self) -> str:
         """Serialize the graph model to a JSON string. Must be called on the asyncio thread."""
         # An encrypted file is not read by people: no indentation
         indent = None if self.files.encrypted else 2
         return self._graph_file_model.model_dump_json(indent=indent, exclude_defaults=True)
-
-    def _write_graph(self, snapshot: str):
-        """Write the snapshot whole (a reader sees the old file or the new one). Runs on the thread pool."""
-        with self._save_lock:
-            self.files.write_definition(snapshot)
-
-    def flush(self):
-        """Flush any pending graph save immediately. Called during shutdown."""
-        if self._save_handle is not None:
-            self._save_handle.cancel()
-            self._save_handle = None
-            self._write_graph(self._take_graph_snapshot())
 
     async def load_editor_model(
         self, editor_name: str, model_name: str
@@ -289,9 +340,27 @@ class NodeGraph(BaseNodeGraph[FileNodeGraphPersist]):
         self.properties = properties
 
     def finalize(self):
-        if self._persist is not None:
-            self._persist.flush()
-        super().finalize()
+        """End the nodes; from here on nothing changes what is stored of the
+        graph (a callback that comes late writes nothing over the definition
+        that is put in its place)."""
+        try:
+            super().finalize()
+        finally:
+            if self._persist is not None:
+                self._persist.close()
+
+    async def wait_finalized(self):
+        """What was to be written of the graph is on disk, and the nodes have ended.
+
+        The files first: a node that takes long to end does not hold its
+        graph's last save up. The nodes are waited for whatever became of
+        the save (its error is raised when they have ended).
+        """
+        try:
+            if self._persist is not None:
+                await self._persist.wait_closed()
+        finally:
+            await super().wait_finalized()
 
     def close_endpoints(self):
         """Close the endpoint connections of a graph that stops while the engine runs.
@@ -466,7 +535,7 @@ class NodeGraph(BaseNodeGraph[FileNodeGraphPersist]):
             self._endpoint_errors.exception(f"{self.name}: flushing the graph's outputs failed")
 
     async def handle_websocket_endpoint(self, websocket: WebSocket):
-        await websocket.accept()
+        await accept_websocket(websocket)
         self._active_web_sockets = (*self._active_web_sockets, websocket)
 
         try:
