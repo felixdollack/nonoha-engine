@@ -1,10 +1,9 @@
-"""The engine's address for nodes (NONOHA_ENGINE_URL) and the rule a remote
-access bridge relies on: reading routes (GET, HEAD) never change anything."""
+"""Reading routes (GET, HEAD) change nothing: a client may send them again, or
+ahead of time, and a page may be opened as often as anyone likes."""
 
 import asyncio
 import hashlib
 import json
-import os
 import pathlib
 import threading
 import urllib.error
@@ -13,62 +12,11 @@ import urllib.request
 import pytest
 from fastapi.routing import APIRoute
 
-from nonoha_core import environment
 from nonoha_core.node_registry import NodeRegistry
 
 from nonoha_engine.access import Access
-from nonoha_engine.engine_url import ENGINE_URL_NAME, engine_url, parse_external_url, set_in_process
 from nonoha_engine.node_flow.node_flow import NodeFlow
 from nonoha_engine.node_flow.router import generate_router
-
-
-# -- the value ---------------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "given, expected",
-    [
-        ("https://abc.dev.nonoha-remote.net", "https://abc.dev.nonoha-remote.net"),
-        ("https://ABC.example.com/", "https://abc.example.com"),
-        ("http://192.168.1.20:8000", "http://192.168.1.20:8000"),
-        ("http://[fe80::1]:8000", "http://[fe80::1]:8000"),
-    ],
-)
-def test_an_external_url_is_an_origin(given, expected):
-    assert parse_external_url(given) == expected
-
-
-@pytest.mark.parametrize(
-    "given",
-    ["ftp://a.example", "https://", "a.example.com", "https://a.example.com/app", "https://a.example.com?x=1",
-     "https://user:pw@a.example.com", "https://a.example.com:99999", "https://a.example.com#top"],
-)
-def test_anything_else_is_refused(given):
-    with pytest.raises(ValueError):
-        parse_external_url(given)
-
-
-def test_without_an_external_url_it_is_this_machines_address():
-    assert engine_url(None, "127.0.0.1", 8001) == "http://127.0.0.1:8001"
-    assert engine_url(None, "0.0.0.0", 8001) == "http://127.0.0.1:8001"
-    assert engine_url(None, "::", 8001) == "http://127.0.0.1:8001"
-    assert engine_url(None, "::1", 8001) == "http://[::1]:8001"
-    assert engine_url("https://e.example.com", "127.0.0.1", 8001) == "https://e.example.com"
-
-
-def test_the_engines_value_wins_over_the_os_and_the_env_file(monkeypatch):
-    monkeypatch.setenv(ENGINE_URL_NAME, "http://stale:1")  # the OS, or a .env loaded before
-    set_in_process("https://e.example.com")
-    assert os.environ[ENGINE_URL_NAME] == "https://e.example.com"
-    with environment.using({}):
-        assert environment.get(ENGINE_URL_NAME) == "https://e.example.com"
-
-
-def test_clients_cannot_write_it():
-    assert environment.name_refusal(ENGINE_URL_NAME) is not None
-
-
-# -- reading routes change nothing ---------------------------------------------------------------------
 
 GRAPH = {
     "properties": {},

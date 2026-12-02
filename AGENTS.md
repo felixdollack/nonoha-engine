@@ -274,14 +274,6 @@ class MyApiNode(BaseNode):
   Otherwise there is no `.env`. A file that cannot be read (not UTF-8, a
   folder) is reported and left untouched; the engine starts without it.
   `--readonly` never changes it.
-- **`NONOHA_ENGINE_URL`** is the engine's own value: the address people
-  open this engine at, for nodes that send links to its pages (a notice, a
-  message, an app's help: `f"{url}/app/..."`). It is `--external-url` when
-  the launcher gives one (nonoha Hub passes its remote access address; a
-  reverse proxy or LAN name: pass it yourself), otherwise this machine's
-  address (`http://127.0.0.1:<port>`; with `--port 0` it is set once the
-  server listens). It overrides the OS environment and `.env`. A sealed
-  build's app has no such option: its links are this machine's address.
 - Names that steer processes or libraries (`PATH`, `*_PROXY`, `PYTHON*`,
   `SSL_*`, `NONOHA_*`, ...) cannot be written by clients; libraries' own
   settings (proxy, certificates, `OMP_NUM_THREADS`) belong in the OS
