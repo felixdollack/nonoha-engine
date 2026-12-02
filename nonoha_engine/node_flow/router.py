@@ -36,7 +36,7 @@ _LINK_FILE_HEADERS = {**_FILE_HEADERS, "referrer-policy": "no-referrer"}
 _P = "/node-flow"
 _G = _P + "/graphs/{graph_name}"
 # The level each route needs (docs: "Access"). A route that is not here needs "full": every
-# route is listed (tests/test_access_routes.py), this only keeps a forgotten one closed.
+# route is listed, this only keeps a forgotten one closed.
 ROUTE_LEVELS: dict[tuple[str, str], Level] = {
     # Anyone: what a client needs to know before it has a token
     ("GET", _P + "/capabilities"): Level.NONE,
@@ -121,6 +121,73 @@ def generate_router(
     if access is None:
         access = Access(None)
     router = checked_router(route_check(access, node_flow.is_visible, ROUTE_LEVELS), prefix=_P)
+
+    # -- Values: what a client may send or read as often as values change (a slider, an app
+    # that reads outputs). Written first: a request is matched against the routes in the
+    # order they are written, and each route ahead of it adds to its time --
+
+    @router.patch("/graphs/{graph_name}/nodes/{node_name}/properties")
+    async def patch_graphs_graph_nodes_node_properties(
+        graph_name: str, node_name: str, properties: dict[str, PropertyDataType]
+    ):
+        graph = node_flow.get_graph(graph_name)
+        if graph is None:
+            raise HTTPException(status_code=404, detail="Graph not found")
+
+        node = graph.get_node(node_name)
+        if node is None:
+            raise HTTPException(status_code=404, detail="Node not found")
+
+        try:
+            node.set_properties(properties)
+        except Exception as e:
+            stack_trace = traceback.format_exc()
+            print(stack_trace)
+
+            raise HTTPException(status_code=400, detail=str(e))
+
+        # Configuration contract: the set_properties caller owns the commit.
+        graph.flush_outputs()
+
+    @router.patch("/graphs/{graph_name}/properties")
+    async def patch_graphs_graph_properties(
+        graph_name: str, properties: dict[str, PropertyDataType], request: Request
+    ):
+        graph = node_flow.get_graph(graph_name)
+        if graph is None:
+            raise HTTPException(status_code=404, detail="Graph not found")
+
+        try:
+            graph.set_properties(properties)
+        except Exception as e:
+            if _client(request).level is Level.FULL:
+                raise HTTPException(status_code=400, detail=str(e))
+            # A node's own text may name what is inside the graph: kept in the log
+            logger.warning(f"Graph {graph_name!r} did not take its properties: {e}")
+            raise HTTPException(status_code=400, detail="The graph did not take the properties") from None
+
+        # Configuration contract: the set_properties caller owns the commit
+        # (GraphPropertiesChanged no longer flushes from its callback).
+        graph.flush_outputs()
+
+    @router.get("/graphs/{graph_name}/outputs/{output_name}/values")
+    async def get_graphs_graph_outputs_output_values(graph_name: str, output_name: str):
+        graph = node_flow.get_graph(graph_name)
+        if graph is None:
+            raise HTTPException(status_code=404, detail="Graph not found")
+
+        port = graph.outputs.get(output_name)
+        if port is None:
+            raise HTTPException(status_code=404, detail="Output not found")
+
+        values = port.current_values
+        if values is None:
+            return Response(content=b"", media_type="application/octet-stream")
+
+        bytes_to_send = port_values_to_bytes(values, port.value_type_list, bytearray())
+        return Response(
+            content=bytes(bytes_to_send), media_type="application/octet-stream"
+        )
 
     @router.get("/capabilities")
     async def get_capabilities() -> dict:
@@ -468,29 +535,6 @@ def generate_router(
 
         return node.properties
 
-    @router.patch("/graphs/{graph_name}/nodes/{node_name}/properties")
-    async def patch_graphs_graph_nodes_node_properties(
-        graph_name: str, node_name: str, properties: dict[str, PropertyDataType]
-    ):
-        graph = node_flow.get_graph(graph_name)
-        if graph is None:
-            raise HTTPException(status_code=404, detail="Graph not found")
-
-        node = graph.get_node(node_name)
-        if node is None:
-            raise HTTPException(status_code=404, detail="Node not found")
-
-        try:
-            node.set_properties(properties)
-        except Exception as e:
-            stack_trace = traceback.format_exc()
-            print(stack_trace)
-
-            raise HTTPException(status_code=400, detail=str(e))
-
-        # Configuration contract: the set_properties caller owns the commit.
-        graph.flush_outputs()
-
     @router.patch("/graphs/{graph_name}/nodes/{node_name}/property-groups")
     async def patch_graphs_graph_nodes_node_property_groups(
         graph_name: str,
@@ -545,27 +589,6 @@ def generate_router(
             raise HTTPException(status_code=404, detail="Graph not found")
 
         return graph.properties
-
-    @router.patch("/graphs/{graph_name}/properties")
-    async def patch_graphs_graph_properties(
-        graph_name: str, properties: dict[str, PropertyDataType], request: Request
-    ):
-        graph = node_flow.get_graph(graph_name)
-        if graph is None:
-            raise HTTPException(status_code=404, detail="Graph not found")
-
-        try:
-            graph.set_properties(properties)
-        except Exception as e:
-            if _client(request).level is Level.FULL:
-                raise HTTPException(status_code=400, detail=str(e))
-            # A node's own text may name what is inside the graph: kept in the log
-            logger.warning(f"Graph {graph_name!r} did not take its properties: {e}")
-            raise HTTPException(status_code=400, detail="The graph did not take the properties") from None
-
-        # Configuration contract: the set_properties caller owns the commit
-        # (GraphPropertiesChanged no longer flushes from its callback).
-        graph.flush_outputs()
 
     @router.get("/graphs/{graph_name}/inputs")
     async def get_graphs_graph_inputs(graph_name: str):
@@ -676,25 +699,6 @@ def generate_router(
             raise HTTPException(status_code=404, detail="Output not found")
 
         graph.remove_output_port(output_name)
-
-    @router.get("/graphs/{graph_name}/outputs/{output_name}/values")
-    async def get_graphs_graph_outputs_output_values(graph_name: str, output_name: str):
-        graph = node_flow.get_graph(graph_name)
-        if graph is None:
-            raise HTTPException(status_code=404, detail="Graph not found")
-
-        port = graph.outputs.get(output_name)
-        if port is None:
-            raise HTTPException(status_code=404, detail="Output not found")
-
-        values = port.current_values
-        if values is None:
-            return Response(content=b"", media_type="application/octet-stream")
-
-        bytes_to_send = port_values_to_bytes(values, port.value_type_list, bytearray())
-        return Response(
-            content=bytes(bytes_to_send), media_type="application/octet-stream"
-        )
 
     @router.get("/graphs/{graph_name}/edges")
     async def get_graphs_graph_edges(graph_name: str):

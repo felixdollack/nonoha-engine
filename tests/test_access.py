@@ -3,13 +3,16 @@
 import asyncio
 import json
 import pathlib
+import re
 import threading
 import urllib.error
 import urllib.request
 
 import numpy as np
 import pytest
+from fastapi import FastAPI
 from fastapi.routing import APIRoute, APIWebSocketRoute
+from starlette.routing import Match
 
 from nonoha_core.node_registry import NodeRegistry
 
@@ -61,6 +64,28 @@ def test_every_route_has_a_level_and_the_table_names_only_routes():
             routes.add(("WS", route.path))
     assert routes - set(ROUTE_LEVELS) == set(), "routes without a level"
     assert set(ROUTE_LEVELS) - routes == set(), "levels of routes that do not exist"
+
+
+def test_the_value_routes_are_matched_first_and_each_path_reaches_its_own_route():
+    """A request is matched against the routes in order: what a client may send or
+    read as often as values change comes first, and no path reaches another route."""
+    app = FastAPI()
+    app.include_router(generate_router(NodeFlow(NodeRegistry())))
+    routes = [r for r in app.router.routes if isinstance(r, (APIRoute, APIWebSocketRoute))]
+    assert [(m, r.path) for r in routes[:3] for m in r.methods] == [
+        ("PATCH", "/node-flow/graphs/{graph_name}/nodes/{node_name}/properties"),
+        ("PATCH", "/node-flow/graphs/{graph_name}/properties"),
+        ("GET", "/node-flow/graphs/{graph_name}/outputs/{output_name}/values"),
+    ]
+    for route in routes:
+        path = re.sub(r"\{[^}]+\}", "x", re.sub(r"\{[^}:]+:path\}", "a/b.txt", route.path))
+        if isinstance(route, APIWebSocketRoute):
+            scopes = [{"type": "websocket", "path": path, "root_path": ""}]
+        else:
+            scopes = [{"type": "http", "path": path, "root_path": "", "method": m} for m in route.methods]
+        for scope in scopes:
+            first = next(r for r in app.router.routes if r.matches(scope)[0] is Match.FULL)
+            assert first is route, (scope.get("method", "WS"), route.path, first.path)
 
 
 # -- what a request presents -----------------------------------------------------------------------

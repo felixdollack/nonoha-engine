@@ -300,6 +300,18 @@ def test_a_running_graphs_references_are_asked_of_its_nodes(tmp_path):
     assert order == ["source", "user"] and (stop.status, stop.details) == (409, ["user"])
 
 
+def test_a_graph_does_not_start_before_a_graph_its_nodes_refer_to(tmp_path):
+    """Not only a proxy: the flow looks up what any node refers to as it adds the graph."""
+    user = {"properties": {}, "inputs": {}, "outputs": {}, "edges": [],
+            "nodes": {"Pointer_1": {"type": "Pointer", "properties": {"graph_name": "source"}}}}
+
+    async def scenario(flow, vnf):
+        return list(flow.graph_names), {g["name"]: g["error"] for g in flow.status()["graphs"] if g["state"] == "failed"}
+
+    order, failed = run(scenario, tmp_path, startup=["user", "source"], graphs={"source": SOURCE, "user": user}, continue_on_graph_error=True)
+    assert order == ["source"] and failed == {"user": f"Graph 'source' is not in the flow{NOT_IN_FLOW}"}
+
+
 def test_an_edge_that_cannot_be_made_is_kept_at_a_start_and_in_a_new_definition(tmp_path, caplog):
     """As a rescue (a plugin's ports changed): the graph runs, the edge waits, the log says so."""
     loose = {**SOURCE, "edges": [*SOURCE["edges"], {"source": "Abs_1.gone", "target": ".out"}]}

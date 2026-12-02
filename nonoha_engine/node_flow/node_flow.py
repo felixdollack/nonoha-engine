@@ -88,11 +88,10 @@ class NodeFlow(BaseNodeFlow[NodeGraph]):
 
     A graph runs only while the graphs it refers to run (a GraphProxy's
     target). So the startup list is loaded in its order: a graph refers only
-    to graphs started before it (a GraphProxy whose target does not run
-    then, listed after it or not at all, fails, and its graph is not
-    started); a graph that running graphs refer to is neither
-    stopped nor given another definition (its nodes, edges and ports can
-    still be changed one by one). What the flow knows of a graph's
+    to graphs started before it (one that refers to a graph listed after it,
+    or not listed, is not started); a graph that running graphs refer to is
+    neither stopped nor given another definition (its nodes, edges and ports
+    can still be changed one by one). What the flow knows of a graph's
     references is what its nodes refer to now: a reference that arrives as
     a value while the graph runs (a GraphProxy's ``@graph_name`` port) is
     known from then on.
@@ -403,7 +402,7 @@ class NodeFlow(BaseNodeFlow[NodeGraph]):
         self._loading = True
         try:
             # In the order of the list: a graph refers only to graphs started
-            # before it (a proxy whose target is listed after it fails)
+            # before it (one that refers to a graph after it is not started)
             for graph_name in names:
                 try:
                     files = self._files(dir_path / "graphs" / f"{graph_name}.vng")
