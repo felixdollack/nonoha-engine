@@ -347,7 +347,7 @@ nonoha-engine/
 ├── packages/               # Submodule packages
 │   ├── nonoha-core/        # Core node definitions (submodule)
 │   └── sci-nodes/          # scipy-dependent nodes (submodule)
-├── templates/              # Workspace templates (copied by nonoha-hub)
+├── templates/              # Workspace templates (copied into new workspaces)
 │   └── default/            # Default template (plugins, flows, app)
 ├── tests/                  # Test suite
 ├── docs/                   # Documentation

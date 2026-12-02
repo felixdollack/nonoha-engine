@@ -1,6 +1,7 @@
 """The ``.env`` file: where a deployment keeps its environment values.
 
-Grammar (a common dotenv subset; the Hub and CLI implement the same):
+Grammar (a common dotenv subset; other programs that read or write the file
+follow the same):
 
 - blank lines and lines starting with ``#`` are kept as they are
 - ``[export ]NAME=VALUE`` with ``NAME`` matching ``[A-Za-z_][A-Za-z0-9_]*``

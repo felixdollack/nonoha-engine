@@ -261,8 +261,8 @@ class MyApiNode(BaseNode):
   `.env`), and values set while running (the editor's Environment settings;
   `GET/PUT/DELETE /node-flow/env`, which never return values).
 - Which `.env`: only the one the launcher names. `--env-file PATH`
-  (`RuntimeConfig.env_file`): a workspace's `<workspace>/.env` (nonoha Hub
-  and `nonoha ws run` pass it; started by hand, add `--env-file .env`).
+  (`RuntimeConfig.env_file`): a workspace's `<workspace>/.env` (the
+  launcher passes it; started by hand, add `--env-file .env`).
   `RuntimeConfig.app_id`: an app's per-user `.env`, never next to the
   executable:
   - Windows: `%LOCALAPPDATA%\nonoha\apps\<app_id>\.env`
@@ -374,7 +374,7 @@ sends no token).
 ### Sealed builds
 
 `RuntimeConfig(graph_key=..., full_tokens=(...), anonymous_level="use",
-external_plugins=False)` is what nonoha Hub's sealed build generates: the
+external_plugins=False)` is what a sealed build runs with: the
 graph files are read only encrypted with `graph_key` (`main.py
 encrypt-graphs VNF`, the key on stdin; a plain definition next to them stops
 the start), the developer's tokens are baked in as hashes (the list may then
