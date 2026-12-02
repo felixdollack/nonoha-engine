@@ -32,14 +32,14 @@ class RuntimeConfig:
     app_id: str | None = None
     # Who may do what (docs: "Access"). The launcher's values are the most a
     # start may allow: the command line can only narrow them.
-    # What a client without a token may do: "none", "use" or "full" (every
+    # What a client without a token may do: "none", "interact", "use" or "full" (every
     # route; the engine as it always was). --anonymous-level narrows it.
     anonymous_level: str = "full"
     # The token list (--access-file overrides). None: with app_id,
     # <per-user dir>/nonoha/apps/<app_id>/access.json; without, no list.
     access_file: str | None = None
     # Tokens of level "full" the launcher fixes, as "sha256:<hex>" of each
-    # token. Given, the token list may hold "use" tokens only.
+    # token. Given, the token list may hold tokens below "full" only.
     full_tokens: tuple[str, ...] = ()
     # The flow's key (GraphCipher.new_key()): given, graph files are read and
     # written encrypted, and only so (a plain definition stops the start).

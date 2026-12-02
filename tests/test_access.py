@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import pathlib
 import re
 import threading
@@ -86,6 +87,22 @@ def test_the_value_routes_are_matched_first_and_each_path_reaches_its_own_route(
         for scope in scopes:
             first = next(r for r in app.router.routes if r.matches(scope)[0] is Match.FULL)
             assert first is route, (scope.get("method", "WS"), route.path, first.path)
+
+
+def test_interact_reads_the_flow_and_exchanges_values_but_stores_nothing():
+    """The line between interact and use: every reading route of the flow is open at interact, and
+    the only other routes there exchange values or sign a link; whatever is stored needs use."""
+    for (method, path), level in ROUTE_LEVELS.items():
+        if method == "GET" and path != "/node-flow/tokens":  # the token list is managed at full
+            assert level <= Level.INTERACT, (method, path)
+    assert {key for key, level in ROUTE_LEVELS.items() if level is Level.INTERACT and key[0] != "GET"} == {
+        ("WS", "/node-flow/graphs/{graph_name}/endpoint/ws"),
+        ("POST", "/node-flow/graphs/{graph_name}/data-links"),
+    }
+    # The inspector stays at use: its sessions are few and shared with the editor
+    assert ROUTE_LEVELS[("WS", "/node-flow/graphs/{graph_name}/inspector/ws")] is Level.USE
+    assert [Level.parse(label).label for label in ("none", "interact", "use", "full")] == ["none", "interact", "use", "full"]
+    assert Level.NONE < Level.INTERACT < Level.USE < Level.FULL
 
 
 # -- what a request presents -----------------------------------------------------------------------
@@ -197,21 +214,14 @@ def test_a_read_only_engine_does_not_change_its_tokens(tmp_path):
 # -- over HTTP and WebSocket, against a real server --------------------------------------------------
 
 
-@pytest.fixture
-def engine(tmp_path):
-    """A server whose list says: anonymous level none, a full token and a use token."""
+def start_engine(vnf: pathlib.Path, list_path: pathlib.Path, env_settings=None) -> dict:
+    """A real server with the token list at ``list_path``: {"port", "access", "stop"}."""
     import uvicorn
 
     import nonoha_engine
     from nonoha_engine.plugin_management.plugin_host import PluginHost
     from nonoha_engine.runtime_config import RuntimeConfig
 
-    vnf = write_flow(tmp_path)
-    list_path = tmp_path / "access.json"
-    with editing_list(list_path) as token_list:
-        token_list.anonymous_level = Level.NONE  # the list narrows it; the start allows full
-        _, full = token_list.issue("admin", Level.FULL)
-        use_record, use = token_list.issue("app", Level.USE)
     holder = {}
     ready = threading.Event()
 
@@ -226,7 +236,7 @@ def engine(tmp_path):
             registry = NodeRegistry()
             app, _, _ = await nonoha_engine._generate_app(
                 registry, NodeFlow(registry), pathlib.Path(nonoha_engine.__file__).parents[1], vnf, PluginHost(),
-                RuntimeConfig(), None, editor_html_path=None, access=access,
+                RuntimeConfig(), None, editor_html_path=None, access=access, env_settings=env_settings,
             )
             server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, loop="asyncio",
                                                    ws="websockets-sansio", ws_per_message_deflate=False, log_level="warning"))
@@ -244,9 +254,27 @@ def engine(tmp_path):
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     assert ready.wait(30), "server did not start"
-    yield {"port": holder["port"], "full": full, "use": use, "use_id": use_record.id}
-    holder["server"].should_exit = True
-    thread.join(10)
+
+    def stop():
+        holder["server"].should_exit = True
+        thread.join(10)
+
+    return {"port": holder["port"], "access": holder["access"], "stop": stop}
+
+
+@pytest.fixture
+def engine(tmp_path):
+    """A server whose list says: anonymous level none, a full, a use and an interact token."""
+    vnf = write_flow(tmp_path)
+    list_path = tmp_path / "access.json"
+    with editing_list(list_path) as token_list:
+        token_list.anonymous_level = Level.NONE  # the list narrows it; the start allows full
+        _, full = token_list.issue("admin", Level.FULL)
+        use_record, use = token_list.issue("app", Level.USE)
+        _, interact = token_list.issue("visitors", Level.INTERACT)
+    server = start_engine(vnf, list_path)
+    yield {"port": server["port"], "full": full, "use": use, "use_id": use_record.id, "interact": interact}
+    server["stop"]()
 
 
 def call(engine, method, path, token=None, body=None, prefix="/node-flow"):
@@ -302,7 +330,7 @@ def test_tokens_through_the_api(engine):
     tablet = body["token"]
     assert call(engine, "GET", "/graphs", tablet)[:2] == (200, ["main"])
     listed = call(engine, "GET", "/tokens", engine["full"])[1]
-    assert {t["name"] for t in listed} == {"admin", "app", "tablet"} and "token" not in listed[0]
+    assert {t["name"] for t in listed} == {"admin", "app", "visitors", "tablet"} and "token" not in listed[0]
     assert call(engine, "DELETE", f"/tokens/{body['id']}", engine["full"])[0] == 200
     assert call(engine, "GET", "/graphs", tablet)[0] == 401
     # A use token does not manage tokens
@@ -346,6 +374,110 @@ def test_data_links_open_what_they_name_until_the_token_goes(engine):
     assert status == 403  # a hidden graph's data
     assert call(engine, "DELETE", f"/tokens/{engine['use_id']}", engine["full"])[0] == 200
     assert call(engine, "GET", url + "a.md", prefix="")[0] == 403
+
+
+def test_an_interact_token_reads_and_sends_values_but_changes_nothing_stored(engine):
+    from websockets.exceptions import InvalidStatus
+    from websockets.sync.client import connect
+
+    token = engine["interact"]
+    assert call(engine, "GET", "/tokens/me", token)[1]["level"] == "interact"
+    assert call(engine, "GET", "/graphs", token)[:2] == (200, ["main"])
+    assert call(engine, "GET", "/graphs/main/nodes", token)[0] == 200
+    assert call(engine, "GET", "/graphs/core/nodes", token)[1]["detail"]["reason"] == "hidden"
+    assert call(engine, "GET", "/graphs/main/data/reports/a.md?raw", token)[:2] == (200, b"# report")
+    assert call(engine, "POST", "/graphs/main/data-links", token, {"path": "reports/a.md"})[0] == 200
+    for method, path, body in (
+        ("PATCH", "/graphs/main/properties", {}),
+        ("PUT", "/graphs/main/data/new.txt", {}),
+        ("DELETE", "/graphs/main/data/reports/a.md", None),
+        ("PUT", "/env/TEST_VALUE", {"value": "v"}),
+        ("POST", "/graphs/main/stop", None),
+        ("POST", "/tokens", {"name": "more", "level": "interact"}),
+    ):
+        status, body, _ = call(engine, method, path, token, body)
+        assert status == 403 and body["detail"]["reason"] == "level", (method, path)
+
+    base = f"ws://127.0.0.1:{engine['port']}/node-flow/graphs/main"
+    with connect(f"{base}/endpoint/ws", subprotocols=["nonoha", f"nonoha.token.{token}"], open_timeout=5) as socket:
+        assert socket.subprotocol == "nonoha"
+    with pytest.raises(InvalidStatus):
+        connect(f"{base}/inspector/ws", subprotocols=["nonoha", f"nonoha.token.{token}"], open_timeout=5).close()
+
+    # Issued like any other token (issuing is full)
+    status, body, _ = call(engine, "POST", "/tokens", engine["full"], {"name": "more visitors", "level": "interact"})
+    assert status == 200 and body["level"] == "interact"
+    assert call(engine, "GET", "/graphs", body["token"])[:2] == (200, ["main"])
+
+
+def start_engine_with_env(tmp_path, env_text: bytes) -> tuple[dict, dict, pathlib.Path]:
+    """A server whose visible graph declares TEST_A, its .env in a folder of its own holding ``env_text``:
+    (server, tokens by level label, the .env)."""
+    from nonoha_engine.env_settings import EnvSettings
+
+    vnf = write_flow(tmp_path)
+    sender = vnf / "graphs" / "sender.vng"
+    sender.mkdir()
+    (sender / "graph.json").write_text(json.dumps({
+        "properties": {}, "inputs": {}, "outputs": {}, "edges": [],
+        "nodes": {"Send": {"type": "PortValuesSend", "properties": {
+            "url": "ws://127.0.0.1:9/none", "target_port": "x", "auto_reconnect": False, "token_env": "TEST_A",
+        }}},
+    }), encoding="utf-8")
+    (vnf / "flow.json").write_text(json.dumps({"graphs": ["core", "main", "sender"]}), encoding="utf-8")
+    folder = tmp_path / "user-folder"
+    folder.mkdir()
+    env_path = folder / ".env"
+    env_path.write_bytes(env_text)
+    settings = EnvSettings(env_path)
+    settings.load_into_process()
+    list_path = tmp_path / "access.json"
+    tokens = {}
+    with editing_list(list_path) as token_list:
+        token_list.anonymous_level = Level.NONE
+        for level in (Level.FULL, Level.USE, Level.INTERACT):
+            tokens[level.label] = token_list.issue(level.label, level)[1]
+    return start_engine(vnf, list_path, env_settings=settings), tokens, env_path
+
+
+def test_below_full_the_environment_file_is_named_not_located(tmp_path):
+    """Where the file is may name the OS user (its folder); a client below full is told its name only."""
+    os.environ.pop("TEST_A", None)
+    server, tokens, env_path = start_engine_with_env(tmp_path, b"TEST_A=\xff\n")  # not UTF-8: unreadable
+    folder = str(env_path.parent)
+    try:
+        engine = {"port": server["port"]}
+        body = call(engine, "GET", "/env", tokens["full"])[1]
+        assert body["file"] == str(env_path)
+        assert folder in {i["name"]: i for i in body["items"]}["TEST_A"]["reason"]  # why it cannot be written
+        for label in ("use", "interact"):
+            status, body, _ = call(engine, "GET", "/env", tokens[label])
+            assert status == 200 and body["file"] == ".env"
+            assert {i["name"]: i for i in body["items"]}["TEST_A"]["reason"].startswith("Cannot read .env")
+            assert folder not in json.dumps(body)
+        # A write that is refused says why, without the folder either
+        status, body, _ = call(engine, "PUT", "/env/TEST_A", tokens["use"], {"value": "v"})
+        assert status == 409 and "Cannot read .env" in body["detail"] and folder not in json.dumps(body)
+    finally:
+        server["stop"]()
+        os.environ.pop("TEST_A", None)
+
+
+def test_below_use_no_environment_value_is_writable(tmp_path):
+    """The status a client gets says what it may write: below use nothing, with the reason."""
+    os.environ.pop("TEST_A", None)
+    server, tokens, _ = start_engine_with_env(tmp_path, b"TEST_A=old\n")
+    try:
+        engine = {"port": server["port"]}
+        body = call(engine, "GET", "/env", tokens["use"])[1]
+        assert body["writable"] and {i["name"]: i for i in body["items"]}["TEST_A"]["writable"]
+        body = call(engine, "GET", "/env", tokens["interact"])[1]
+        item = {i["name"]: i for i in body["items"]}["TEST_A"]
+        assert not body["writable"] and not item["writable"] and "access level use" in item["reason"]
+        assert call(engine, "PUT", "/env/TEST_A", tokens["interact"], {"value": "v"})[0] == 403
+    finally:
+        server["stop"]()
+        os.environ.pop("TEST_A", None)  # the engine put the file's value into the process
 
 
 # -- a node of a visible graph does not reach inside a hidden one -------------------------------------

@@ -42,33 +42,37 @@ ROUTE_LEVELS: dict[tuple[str, str], Level] = {
     ("GET", _P + "/capabilities"): Level.NONE,
     ("GET", _P + "/tokens/me"): Level.NONE,
     ("GET", _P + "/data-links/{link}/{file_path:path}"): Level.NONE,  # the link is checked itself
-    # use: run and set up what the flow offers
-    ("GET", _P + "/plugins"): Level.USE,
-    ("GET", _P + "/catalog/nodes"): Level.USE,
-    ("GET", _P + "/env"): Level.USE,
+    # interact: read what the flow offers and exchange values with its graphs. Stores nothing: every
+    # reading route of the flow (GET, HEAD) is here, and a data link is a signature, not a record
+    ("GET", _P + "/plugins"): Level.INTERACT,
+    ("GET", _P + "/catalog/nodes"): Level.INTERACT,
+    ("GET", _P + "/env"): Level.INTERACT,  # names and status only; below full, not where the file is
+    ("GET", _P + "/graphs"): Level.INTERACT,
+    ("GET", _P + "/flow"): Level.INTERACT,
+    ("GET", _G + "/definition"): Level.INTERACT,
+    ("GET", _G + "/nodes"): Level.INTERACT,
+    ("GET", _G + "/nodes/{node_name}"): Level.INTERACT,
+    ("GET", _G + "/nodes/{node_name}/properties"): Level.INTERACT,
+    ("GET", _G + "/properties"): Level.INTERACT,
+    ("GET", _G + "/inputs"): Level.INTERACT,
+    ("GET", _G + "/outputs"): Level.INTERACT,
+    ("GET", _G + "/outputs/{output_name}/values"): Level.INTERACT,
+    ("GET", _G + "/edges"): Level.INTERACT,
+    ("GET", _G + "/editors/{editor_name}/models/{model_name}"): Level.INTERACT,
+    ("GET", _G + "/data/{file_path:path}"): Level.INTERACT,
+    ("GET", _G + "/data/"): Level.INTERACT,
+    ("WS", _G + "/endpoint/ws"): Level.INTERACT,
+    ("POST", _G + "/data-links"): Level.INTERACT,
+    # use: also set up what the flow offers (changes that are stored)
     ("PUT", _P + "/env/{name}"): Level.USE,
     ("DELETE", _P + "/env/{name}"): Level.USE,
-    ("GET", _P + "/graphs"): Level.USE,
-    ("GET", _P + "/flow"): Level.USE,
-    ("GET", _G + "/definition"): Level.USE,
-    ("GET", _G + "/nodes"): Level.USE,
-    ("GET", _G + "/nodes/{node_name}"): Level.USE,
-    ("GET", _G + "/nodes/{node_name}/properties"): Level.USE,
-    ("GET", _G + "/properties"): Level.USE,
     ("PATCH", _G + "/properties"): Level.USE,
-    ("GET", _G + "/inputs"): Level.USE,
-    ("GET", _G + "/outputs"): Level.USE,
-    ("GET", _G + "/outputs/{output_name}/values"): Level.USE,
-    ("GET", _G + "/edges"): Level.USE,
-    ("GET", _G + "/editors/{editor_name}/models/{model_name}"): Level.USE,
-    ("WS", _G + "/endpoint/ws"): Level.USE,
-    ("WS", _G + "/inspector/ws"): Level.USE,
-    ("GET", _G + "/data/{file_path:path}"): Level.USE,
-    ("GET", _G + "/data/"): Level.USE,
     ("PUT", _G + "/data/{file_path:path}"): Level.USE,
     ("POST", _G + "/data/{file_path:path}"): Level.USE,
     ("DELETE", _G + "/data/{file_path:path}"): Level.USE,
-    ("POST", _G + "/data-links"): Level.USE,
+    # The engine has one inspector: its sessions are few and shared with the editor, and a session may end
+    # the engine-wide pause that protects the event loop
+    ("WS", _G + "/inspector/ws"): Level.USE,
     # full: change the design and run the engine
     ("POST", _P + "/graphs"): Level.FULL,
     ("PUT", _P + "/flow/startup"): Level.FULL,
@@ -253,12 +257,30 @@ def generate_router(
             raise HTTPException(status_code=404, detail="Environment settings are not available")
         return env_settings
 
+    def _unlocated(text: str, client: Client) -> str:
+        """Below full, the environment file is named, not located (its folder may name the OS user)."""
+        path = _env_settings().path
+        if client.level is Level.FULL or path is None:
+            return text
+        return text.replace(str(path), path.name)
+
     def _env_status(status: dict, client: Client) -> dict:
-        """The status as this client may see it: below full, where a hidden graph declares a name is left out."""
+        """The status as this client may see it: below full, where a hidden graph declares a name is left
+        out, and the file is named, not located; below use, nothing is writable (its level cannot write)."""
         if client.level is Level.FULL:
             return status
+        if status["file"] is not None:
+            status["file"] = _unlocated(status["file"], client)
+        may_write = client.level >= Level.USE
+        if not may_write:
+            status["writable"] = False
         for item in status["items"]:
             item["declared_by"] = [by for by in item["declared_by"] if node_flow.is_visible(by.split("/", 1)[0])]
+            if not may_write and item["writable"]:
+                item["writable"] = False
+                item["reason"] = "Changing it needs the access level use"
+            if "reason" in item:
+                item["reason"] = _unlocated(item["reason"], client)
         return status
 
     @router.get("/env")
@@ -277,9 +299,9 @@ def generate_router(
                 # File I/O (with fsync) in a thread, off the event loop
                 await asyncio.to_thread(env_file.write_value, path, name, value)
             except EnvSettingError as e:
-                raise HTTPException(status_code=e.status_code, detail=e.message) from None
+                raise HTTPException(status_code=e.status_code, detail=_unlocated(e.message, client)) from None
             except env_file.EnvFileError as e:
-                raise HTTPException(status_code=409, detail=str(e)) from None
+                raise HTTPException(status_code=409, detail=_unlocated(str(e), client)) from None
             settings.apply_write(name, value)
         return _env_status(settings.status(declared), client)
 

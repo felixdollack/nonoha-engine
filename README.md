@@ -101,15 +101,15 @@ Options:
   --allow-origin ORIGIN Accept requests from pages at this origin (e.g. https://dash.example.com). Repeatable
   --env-file PATH       The .env file with this deployment's environment values
   --access-file PATH    The token list (who may use the engine; see AGENTS.md "Access")
-  --anonymous-level L   What a client without a token may do: none, use or full (never more than the program allows)
+  --anonymous-level L   What a client without a token may do: none, interact, use or full (never more than the program allows)
   --log-level LEVEL     Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
   --debug-save-log      Save logs to file for debugging
   --version             Show version information
   --help                Show help message
 
 Subcommands:
-  access issue NAME --level use|full [--json]   Issue a token (engine stopped; its value is shown once)
-  access list [--json] | revoke ID | anonymous none|use|full
+  access issue NAME --level interact|use|full [--json]   Issue a token (engine stopped; its value is shown once)
+  access list [--json] | revoke ID | anonymous none|interact|use|full
   encrypt-graphs VNF    Encrypt a flow's graph files in place (the key on stdin)
   catalog -o FILE       Write the node catalog as JSON
 ```

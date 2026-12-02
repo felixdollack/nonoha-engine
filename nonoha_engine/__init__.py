@@ -404,7 +404,7 @@ def command_access(runtime_config: RuntimeConfig, args):
                     print(json.dumps({**record.public(), "token": token}) if args.json else token)
                 case "list":
                     tokens = [t.public() for t in token_list.tokens]
-                    print(json.dumps(tokens) if args.json else "\n".join(f"{t['id']}  {t['level']:4}  {t['name']}" for t in tokens))
+                    print(json.dumps(tokens) if args.json else "\n".join(f"{t['id']}  {t['level']:8}  {t['name']}" for t in tokens))
                 case "revoke":
                     if token_list.revoke(args.token_id) is None:
                         raise SystemExit(f"access: no token {args.token_id}")
@@ -443,11 +443,11 @@ def _warn_exposure(bind_host: str, allow_hosts: tuple[str, ...], anonymous_level
     """
     if anonymous_level is Level.NONE:
         return
-    can = (
-        "edit graphs and run code on this machine"
-        if anonymous_level is Level.FULL
-        else "use the visible graphs (their inputs, properties, data files and environment values)"
-    )
+    can = {
+        Level.INTERACT: "read the visible graphs and their data files, and send values to their inputs",
+        Level.USE: "use the visible graphs (their inputs, properties, data files and environment values)",
+        Level.FULL: "edit graphs and run code on this machine",
+    }[anonymous_level]
     if bind_host not in ("127.0.0.1", "localhost", "::1"):
         logging.warning(f"Listening on {bind_host}: anyone on the same network can {can} without a token.")
     public = [h for h in allow_hosts if is_public_name(h)]
@@ -611,7 +611,7 @@ async def main(runtime_config: RuntimeConfig):
 
     parser.add_argument(
         "--anonymous-level",
-        choices=("none", "use", "full"),
+        choices=("none", "interact", "use", "full"),
         default=None,
         help="What a client without a token may do (never more than the program allows; default: what it allows)",
         dest="anonymous_level",
@@ -635,14 +635,14 @@ async def main(runtime_config: RuntimeConfig):
     access_commands = access_parser.add_subparsers(dest="access_command", required=True)
     issue_parser = access_commands.add_parser("issue", help="Issue a token; its value is shown this once")
     issue_parser.add_argument("name")
-    issue_parser.add_argument("--level", choices=("use", "full"), required=True)
+    issue_parser.add_argument("--level", choices=("interact", "use", "full"), required=True)
     issue_parser.add_argument("--json", action="store_true")
     list_parser = access_commands.add_parser("list", help="The tokens (never their values)")
     list_parser.add_argument("--json", action="store_true")
     revoke_parser = access_commands.add_parser("revoke", help="Revoke a token by its id")
     revoke_parser.add_argument("token_id")
     anonymous_parser = access_commands.add_parser("anonymous", help="What a client without a token may do")
-    anonymous_parser.add_argument("level", choices=("none", "use", "full"))
+    anonymous_parser.add_argument("level", choices=("none", "interact", "use", "full"))
 
     encrypt_parser = subparsers.add_parser(
         "encrypt-graphs",

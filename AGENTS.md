@@ -321,13 +321,19 @@ edit graphs and run code. With one (Access, below), a client needs a token.
 
 ## Access: tokens, levels and hidden graphs (1.3+)
 
-Every request and WebSocket gets one of three levels:
+Every request and WebSocket gets one of four levels, each with all of the one below:
 
 | Level | What it may do |
 | --- | --- |
 | `none` | nothing (`401`) |
-| `use` | what the flow offers: the visible graphs (definition, nodes, edges, ports, output values, layout, inspector), sending to endpoints, graph properties, `data/` read and write, environment values, data links, the catalog and plugins |
+| `interact` | read what the flow offers and exchange values with it; stores nothing: every reading route of the visible graphs (definition, nodes, edges, ports, output values, layout, graph properties), `data/` read, environment value names and status, the catalog and plugins; sending to and receiving from endpoints; data links |
+| `use` | also set the flow up (changes that are stored): graph properties, `data/` write, environment values; and the inspector (one per engine: few sessions, shared with the editor, and a session may end the engine-wide lag pause) |
 | `full` | everything: editing, starting and stopping graphs, tokens, hiding graphs |
+
+- Below `full`, the environment file is named, not located (`GET /env`
+  answers `.env`, and an error that names the file names it the same way:
+  its folder may name the OS user). Below `use`, `GET /env` reports nothing
+  writable, with the access level as the reason.
 
 - A token (`nnt_` + 32 random bytes) is sent as `Authorization: Bearer`. A
   browser WebSocket, which cannot set headers, offers the subprotocols
@@ -362,8 +368,9 @@ To give a customer ports but not the design, split it in two graphs:
 1. The design (nodes and wiring) goes into a hidden graph with input and
    output ports.
 2. A thin visible graph holds a `GraphProxy` of it and wires the proxy to its
-   own ports. Both graphs are on the startup list; the engine loads the
-   hidden one first, whatever order the list names them in.
+   own ports. Both graphs are on the startup list, the hidden one first: the
+   engine loads the graphs in the list's order, and a graph refers only to
+   graphs already loaded.
 3. Editor nodes (inputs, displays) connect to the visible graph's own ports,
    never to the proxy directly: a client below `full` sees the read-only view,
    which draws the ports and the editor nodes on them, not the engine nodes.

@@ -59,16 +59,24 @@ _LINK_MAX_S = 24 * 3600
 
 
 class Level(IntEnum):
+    """What a client may do, each level all of the one below (docs: "Access").
+
+    ``none``: nothing but asking who it is. ``interact``: read what the flow offers and exchange values with its
+    graphs; it stores nothing. ``use``: also set the flow up (graph properties, data files, environment values:
+    changes that are stored). ``full``: change the design, manage tokens, run the engine.
+    """
+
     NONE = 0
-    USE = 1
-    FULL = 2
+    INTERACT = 1
+    USE = 2
+    FULL = 3
 
     @classmethod
     def parse(cls, text: str) -> "Level":
         try:
             return cls[text.strip().upper()]
         except KeyError:
-            raise ValueError(f"Not a level: {text!r} (none, use or full)") from None
+            raise ValueError(f"Not a level: {text!r} (none, interact, use or full)") from None
 
     @property
     def label(self) -> str:
@@ -167,7 +175,7 @@ class TokenList:
 
     def issue(self, name: str, level: Level) -> tuple[TokenRecord, str]:
         if level is Level.NONE:
-            raise ValueError("A token's level is use or full")
+            raise ValueError("A token's level is interact, use or full")
         token = new_token()
         record = TokenRecord(id=secrets.token_hex(4), name=name, hash=token_hash(token), level=level, created=_now())
         self.tokens.append(record)
