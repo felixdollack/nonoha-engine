@@ -701,20 +701,27 @@ def test_the_new_definition_is_written_after_what_the_old_graph_still_had_to_sav
     assert list(at_once["nodes"]) == ["Negative_1"] and later == at_once
 
 
-def test_a_stop_writes_what_was_still_to_be_written_before_the_nodes_have_ended(tmp_path):
-    graph_model = recorder(S={"end_seconds": 0.3})
+def test_a_stop_writes_what_was_still_to_be_written_before_the_nodes_have_ended(tmp_path, monkeypatch):
+    write = GraphFiles.write_definition
+
+    def written(self, text):
+        write(self, text)
+        StartRecorder.events.append("written")
+
+    monkeypatch.setattr(GraphFiles, "write_definition", written)
 
     async def scenario(flow, vnf):
         graph = flow.get_graph("slow")
-        graph.get_node("S").properties["end_seconds"] = 0.31
+        monkeypatch.setattr(graph.persist, "_SAVE_DEBOUNCE_SECONDS", 60.0)  # only the stop writes it
+        graph.get_node("S").properties["end_seconds"] = 1.01
         graph.notify_properties_changed(graph.get_node("S"))  # its save is held back
-        stopping = asyncio.create_task(flow.stop_graph("slow"))
-        await asyncio.sleep(0.1)
-        meanwhile = (states(flow)["slow"][0], definition_on_disk(vnf, "slow")["nodes"]["S"]["properties"]["end_seconds"])
-        await stopping
-        return meanwhile
+        await flow.stop_graph("slow")
+        return list(StartRecorder.events), definition_on_disk(vnf, "slow")["nodes"]["S"]["properties"]["end_seconds"]
 
-    assert run(scenario, tmp_path, startup=["slow"], graphs={"slow": graph_model}) == ("stopping", 0.31)
+    # The node takes a second to end: the save is written meanwhile, not after it
+    # (the order of the events, not a moment: a write may be slow on a CI runner)
+    events, on_disk = run(scenario, tmp_path, startup=["slow"], graphs={"slow": recorder(S={"end_seconds": 1.0})})
+    assert events == ["start S", "stop S", "written", "ended S"] and on_disk == 1.01
 
 
 def test_a_definition_that_cannot_be_saved_fails_the_stop_and_the_nodes_have_ended(tmp_path, monkeypatch):

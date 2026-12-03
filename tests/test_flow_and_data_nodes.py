@@ -181,8 +181,9 @@ def test_data_files_are_written_and_read_inside_the_nodes_folder(tmp_path):
     written, content, errors, on_disk = asyncio.run(go())
     assert written == ["notes/day/one.md"] * 3  # in the order they were asked for
     assert on_disk == "# One, again\na line\n" and content == [on_disk]
-    assert sorted(errors) == sorted([
-        "FileNotFoundError: No such file or directory", "Invalid path", "Invalid path",
+    # An OS error's type, then the OS's own words (Windows: "The system cannot find the file specified")
+    assert sorted("FileNotFoundError" if e.startswith("FileNotFoundError: ") else e for e in errors) == sorted([
+        "FileNotFoundError", "Invalid path", "Invalid path",
         "OSError: the file is larger than 20 bytes",
     ])
     assert not (tmp_path / "escape.md").exists() and not (tmp_path / "test.vnf" / "escape.md").exists()
