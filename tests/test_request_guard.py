@@ -51,7 +51,7 @@ def make(**kw):
 @pytest.mark.parametrize(
     "host, origin",
     [
-        # Same machine (Hub, kiosk screen), dev editor on :3000, SSH port forwarding
+        # Same machine (a desktop app, a kiosk screen), dev editor on :3000, SSH port forwarding
         ("127.0.0.1:8000", "http://127.0.0.1:8000"),
         ("localhost:8000", "http://localhost:8000"),
         ("127.0.0.1:8765", "http://localhost:3000"),

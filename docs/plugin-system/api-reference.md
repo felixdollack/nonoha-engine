@@ -65,13 +65,33 @@ def set_properties(self, properties: dict):
 ```python
 def finalize(self) -> None
 ```
-Cleanup when node is destroyed.
+Cleanup when node is destroyed. Runs on the event loop and must not wait
+there (for a thread, a child process, a device, the network): it tells them
+to stop.
 
 **Example:**
 ```python
 def finalize(self):
     for input_port in self.inputs.values():
         input_port.unsubscribe(id(self))
+```
+
+##### wait_finalized
+```python
+async def wait_finalized(self) -> None
+```
+Optional. Returns when what `finalize()` told to stop has ended. The engine
+awaits it after `finalize()` and starts nothing before it has returned, so
+what the node held is free for the next node that takes it.
+
+**Example:**
+```python
+def finalize(self):
+    self._quit.set()
+
+async def wait_finalized(self):
+    if self._thread is not None:
+        await asyncio.to_thread(self._thread.join)
 ```
 
 ### NodeRegistry

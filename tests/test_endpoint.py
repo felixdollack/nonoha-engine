@@ -85,11 +85,13 @@ def test_malformed_and_unknown_messages_are_logged_not_raised(caplog):
 class _Socket:
     """A WebSocket that delivers ``messages`` and then disconnects."""
 
+    scope = {"type": "websocket", "headers": []}
+
     def __init__(self, messages):
         self._messages = list(messages)
         self.closed = False
 
-    async def accept(self):
+    async def accept(self, subprotocol=None):
         pass
 
     async def receive(self):

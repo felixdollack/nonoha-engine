@@ -117,15 +117,19 @@ class ProcessSupervisor:
             self._set_state(ProcessState.STOPPING)
         self._stop_event.set()
 
-    def shutdown(self, timeout: float = 5.0) -> None:
-        """Synchronous shutdown. Blocks until worker exits or timeout."""
+    def shutdown(self) -> None:
+        """Tell the worker to end, whatever it is doing (running, starting,
+        waiting to restart). Non-blocking: ``wait_shutdown`` waits."""
         self._stop_event.set()
 
+    def wait_shutdown(self) -> None:
+        """Block until the worker has ended: the process has left (stopped,
+        or killed after the stop timeout). Not for the event loop's thread."""
         with self._lock:
             worker = self._worker_thread
 
-        if worker is not None and worker.is_alive():
-            worker.join(timeout=timeout)
+        if worker is not None:
+            worker.join()
 
         with self._lock:
             self._worker_thread = None
@@ -420,6 +424,7 @@ class ProcessNode(BaseNode):
 
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._supervisor: ProcessSupervisor | None = None
+        self._ending_supervisor: ProcessSupervisor | None = None  # told to shut down, not ended yet
 
         # Input ports
         bool_type = PortValueType(DataType.Bool)
@@ -467,11 +472,16 @@ class ProcessNode(BaseNode):
         self._dispatch_status(self._supervisor.state)
 
     def finalize(self):
+        # Tell the process to stop: wait_finalized waits until it has left
         if self._supervisor is not None:
-            self._supervisor.shutdown(
-                timeout=float(self.properties.get("stop_timeout", 5.0))
-            )
-            self._supervisor = None
+            self._supervisor.shutdown()
+            self._ending_supervisor, self._supervisor = self._supervisor, None
+
+    async def wait_finalized(self):
+        """The process has left: stopped, or killed after ``stop_timeout``."""
+        if self._ending_supervisor is not None:
+            supervisor, self._ending_supervisor = self._ending_supervisor, None
+            await asyncio.to_thread(supervisor.wait_shutdown)
 
     def set_properties(self, properties: dict):
         # ── Phase 1: Parse (local variables only, no self mutation) ──

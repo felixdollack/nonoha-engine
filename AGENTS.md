@@ -79,7 +79,7 @@ echo "quit" > /tmp/engine_stdin
 netstat -ano | findstr ":8000" | findstr "LISTEN"
 taskkill //PID <PID> //F
 ```
-- **nonoha-client-js method names**: `addOutputCallback()` (not `onOutput`), `addClosedCallback()` (not `onClosed`), `dispatchInput()` (not `sendInput`). Check the nonoha-client-js source (`graph-endpoint.ts`) for the exact API.
+- **nonoha-client-js method names**: `addOutputCallback()` (not `onOutput`), `addClosedCallback()` (not `onClosed`), `dispatchInput()` (not `sendInput`). Check the nonoha-client-js source (`graph-client.ts`) for the exact API.
 
 ## Plugin Structure
 
@@ -261,8 +261,8 @@ class MyApiNode(BaseNode):
   `.env`), and values set while running (the editor's Environment settings;
   `GET/PUT/DELETE /node-flow/env`, which never return values).
 - Which `.env`: only the one the launcher names. `--env-file PATH`
-  (`RuntimeConfig.env_file`): a workspace's `<workspace>/.env` (nonoha Hub
-  and `nonoha ws run` pass it; started by hand, add `--env-file .env`).
+  (`RuntimeConfig.env_file`): a workspace's `<workspace>/.env` (the
+  launcher passes it; started by hand, add `--env-file .env`).
   `RuntimeConfig.app_id`: an app's per-user `.env`, never next to the
   executable:
   - Windows: `%LOCALAPPDATA%\nonoha\apps\<app_id>\.env`
@@ -292,7 +292,8 @@ deployment's own copy.
 
 ## Access from Browsers and Other Machines
 
-The engine has no login: whoever reaches it can edit graphs and run code.
+Without a token list, the engine lets anyone who reaches it do everything:
+edit graphs and run code. With one (Access, below), a client needs a token.
 
 - It refuses requests from other web sites (CSRF) and from rebound host
   names (DNS rebinding): `Origin` must be the same origin or loopback, or,
@@ -311,8 +312,82 @@ The engine has no login: whoever reaches it can edit graphs and run code.
   (repeatable; `.example.com` also allows subdomains). Pages on other sites:
   `--allow-origin https://dash.example.com`. Built apps:
   `RuntimeConfig(allow_hosts=(...), allow_origins=(...))`.
+- Data files are served (`?raw`) with `Content-Security-Policy: sandbox` and
+  `X-Content-Type-Options: nosniff`: a file of the data folder shown in a
+  browser runs no script on the engine's origin, where it could call the API.
 - `--host 0.0.0.0` (or a public tunnel) lets anyone who reaches the port
-  edit graphs and run code on this machine.
+  edit graphs and run code on this machine, unless the anonymous level is
+  below `full` (Access).
+
+## Access: tokens, levels and hidden graphs (1.3+)
+
+Every request and WebSocket gets one of four levels, each with all of the one below:
+
+| Level | What it may do |
+| --- | --- |
+| `none` | nothing (`401`) |
+| `interact` | read what the flow offers and exchange values with it; stores nothing: every reading route of the visible graphs (definition, nodes, edges, ports, output values, layout, graph properties), `data/` read, environment value names and status, the catalog and plugins; sending to and receiving from endpoints; data links |
+| `use` | also set the flow up (changes that are stored): graph properties, `data/` write, environment values; and the inspector (one per engine: few sessions, shared with the editor, and a session may end the engine-wide lag pause) |
+| `full` | everything: editing, starting and stopping graphs, tokens, hiding graphs |
+
+- Below `full`, the environment file is named, not located (`GET /env`
+  answers `.env`, and an error that names the file names it the same way:
+  its folder may name the OS user). Below `use`, `GET /env` reports nothing
+  writable, with the access level as the reason.
+
+- A token (`nnt_` + 32 random bytes) is sent as `Authorization: Bearer`. A
+  browser WebSocket, which cannot set headers, offers the subprotocols
+  `nonoha` and `nonoha.token.<token>`; the engine answers `nonoha`.
+- A client without a token gets the anonymous level: the narrowest of
+  `RuntimeConfig(anonymous_level=...)` (the ceiling, default `full`),
+  `--anonymous-level` and the list's `anonymous_level`. Default `full`: as
+  before 1.3.
+- The token list (`--access-file PATH`, or `<per-user dir>/nonoha/apps/<app_id>/access.json`)
+  holds hashes only. While the engine runs it owns the list (an OS lock on
+  `access.json.lock`) and changes it through the API; while it is stopped,
+  `main.py --access-file PATH access issue|list|revoke|anonymous` does.
+- Every route has a level in one table (`node_flow/router.py`
+  `ROUTE_LEVELS`; a route missing from it needs `full`, and a test checks the
+  table against the routes). A refusal is `401` with `WWW-Authenticate`
+  (reason `token`) or `403` with reason `level` or `hidden`.
+- Revoking a token, lowering the anonymous level or hiding a graph closes the
+  WebSockets that may no longer stay.
+- Files a browser opens without a header (an image, a new tab) use a data
+  link: `POST /node-flow/graphs/{g}/data-links` returns a signed address
+  (HMAC, at most 24 h, until the token is revoked or the engine restarts).
+
+### Hidden graphs and thin graphs
+
+A graph with `"hidden": true` in its definition (`PUT /node-flow/graphs/{g}/hidden`,
+full) exists only for full clients: the others get `403` (reason `hidden`) and
+do not see it in lists. Names are not secret. A `GraphControl` in a visible
+graph cannot reach a hidden one.
+
+To give a customer ports but not the design, split it in two graphs:
+
+1. The design (nodes and wiring) goes into a hidden graph with input and
+   output ports.
+2. A thin visible graph holds a `GraphProxy` of it and wires the proxy to its
+   own ports. Both graphs are on the startup list, the hidden one first: the
+   engine loads the graphs in the list's order, and a graph refers only to
+   graphs already loaded.
+3. Editor nodes (inputs, displays) connect to the visible graph's own ports,
+   never to the proxy directly: a client below `full` sees the read-only view,
+   which draws the ports and the editor nodes on them, not the engine nodes.
+
+An editor served by an engine before 1.3 cannot open a protected engine (it
+sends no token).
+
+### Sealed builds
+
+`RuntimeConfig(graph_key=..., full_tokens=(...), anonymous_level="use",
+external_plugins=False)` is what a sealed build runs with: the
+graph files are read only encrypted with `graph_key` (`main.py
+encrypt-graphs VNF`, the key on stdin; a plain definition next to them stops
+the start), the developer's tokens are baked in as hashes (the list may then
+hold `use` tokens only), and no plugin is loaded from outside the app. The
+key is in the program: reading its code reveals the design. That is the
+strength aimed at.
 
 ## Node Implementation
 
@@ -418,6 +493,31 @@ class CounterNode(BaseNode):
             self._task = None
 ```
 
+### A Node Whose End Takes Time (finalize / wait_finalized)
+
+`finalize()` runs on the event loop and must not wait there: not for a
+thread, a child process, a device or the network. It tells them to stop.
+A node whose release takes time also writes `wait_finalized()`, which
+returns when the release is done (the same pair as asyncio's `close()` and
+`wait_closed()`):
+
+```python
+    def finalize(self):
+        self._quit.set()                      # tell the worker to end
+
+    async def wait_finalized(self):
+        if self._thread is not None:          # wait off the event loop
+            await asyncio.to_thread(self._thread.join)
+```
+
+The engine awaits `wait_finalized()` after `finalize()` whenever it stops a
+graph or removes a node, and starts nothing before it has returned: the
+device, file or port the node held is free for the next node that takes it.
+The end must come by itself (a child that does not leave is killed by the
+node after its own timeout): the engine gives a graph 60 seconds and then
+fails the operation. A node with nothing to wait for writes no
+`wait_finalized()`.
+
 ### set_properties with Port Replacement
 
 When properties change port types, replace ports atomically:
@@ -479,39 +579,44 @@ Custom apps are HTML/JS served from `flows/default.vnf/app/` at `http://host:por
 ws://{host}:{port}/node-flow/graphs/{graph_name}/endpoint/ws
 ```
 
-The app communicates with a graph's input/output ports via binary WebSocket protocol.
+The app communicates with a graph's input/output ports via binary WebSocket protocol
+(`wss://` when the page is served over https, as behind a relay).
 
 ### Using nonoha-client.iife.js
 
 ```html
 <script src="nonoha-client.iife.js"></script>
 <script>
-  const host = window.location.hostname;
-  const port = window.location.port;
-  const endpoint = NonohaClient.makeGraphEndpoint(`${host}:${port}`, 'app');
+  // The engine serves the app: its address is the page's own (also behind a relay, on port 443)
+  const gateway = window.location.host;
+  const endpoint = NonohaClient.makeGraphEndpoint(gateway, 'app');
 
   // Listen for output data from graph
   endpoint.addOutputCallback((data) => {
     console.log('Port:', data.portName, 'Values:', data.values);
   });
 
-  // Listen for disconnection
-  endpoint.addClosedCallback((wasClean) => {
-    console.log('Disconnected', wasClean);
+  // Send data to graph input port once the socket is open
+  // (dispatchInput returns false and sends nothing before)
+  endpoint.addOpenedCallback(() => {
+    endpoint.dispatchInput({
+      portName: 'my_input',
+      values: [{
+        dataType: NonohaClient.PortDataType.Float32,
+        shape: [1],
+        array: new Float32Array([42.0])
+      }]
+    });
   });
 
-  // Connect
-  endpoint.connect();
-
-  // Send data to graph input port
-  endpoint.dispatchInput({
-    portName: 'my_input',
-    values: [{
-      dataType: NonohaClient.PortDataType.Float32,
-      shape: [1],
-      array: new Float32Array([42.0])
-    }]
+  // Open the connection again when it drops
+  endpoint.addClosedCallback((wasClean, code, reason) => {
+    setTimeout(() => { endpoint.close(); endpoint.connect(); }, 2000);
   });
+
+  // Connect: prepareEngine first takes the token a launcher (nonoha Hub) hands
+  // over in the page's address; the socket sends it when it opens
+  NonohaClient.prepareEngine(gateway).finally(() => endpoint.connect());
 </script>
 ```
 
@@ -537,13 +642,70 @@ The graph (`app.vng`) must define input/output ports in `graph.json`:
 ```
 
 If the app needs data from another graph, use GraphProxy nodes. A GraphProxy
-resolves its target by name within the same flow (the loaded `.vnf`), via the
-graph's `parent_flow` — so the target graph must be listed **before** the
-referencing graph in `flow.json`. GraphProxy, GraphLoaded and
-GraphPropertiesChanged are implemented in `nonoha-core`
+refers to its target by name within the same flow (the loaded `.vnf`) and is
+the connection between the two graphs: closed while its graph is built, open
+while its graph runs. When it opens, each of its ports passes the latest
+value of its source once, the inputs first and then the outputs, each in the
+target's order; from then on values pass at once.
+
+A graph runs only while the graphs it refers to run, and those are not
+exchanged under it:
+
+- `flow.json` lists the graphs in the order they start: a graph after the
+  graphs it refers to. A graph listed before a graph it refers to, or whose
+  target is not on the list, does not load when the engine starts (the
+  error names the graph it refers to).
+- A graph's references are what its nodes refer to now (a proxy's
+  `graph_name`). A name that reaches the proxy as a value (its `@graph_name`
+  port) is a reference from the moment it arrives: the graph named must run
+  by then.
+- A graph whose target does not run is not started (422), and a graph that
+  running graphs refer to is neither stopped nor given another definition
+  (409: stop the graphs that refer to it first). A graph cannot refer to
+  itself or in a circle.
+- The target's nodes, edges and ports can be changed one by one while both
+  run. The proxy's ports follow the target's; an edge at a port the target
+  no longer has stays in the referring graph as an invalid edge and delivers
+  again when a port of that name is back. What is done to the target never
+  rewrites the graph that refers to it (its edges, its dispatch flags).
+
+GraphProxy,
+GraphLoaded and GraphPropertiesChanged are implemented in `nonoha-core`
 (`nonoha_core/nodes/graph_nodes.py`) and registered by core's
-`register_nodes()`; only the WebSocket-based PortValuesSend node remains
-engine-side.
+`register_nodes()`; the WebSocket-based PortValuesSend node and GraphControl
+are engine-side.
+
+### Changing graphs while the engine runs
+
+While the engine runs, it is the only writer of `flow.json` and of the graph
+files (it saves what it holds, so an edited file is overwritten). Change
+graphs through its API instead (`docs/api-reference.md`, "Graphs While the
+Engine Runs"); edit the files directly only while the engine is stopped.
+
+- Small steps (a node, an edge, a property): the node, edge and property
+  routes, as the editor uses them. The graph runs in every state in between.
+- A whole change at once: `GET /node-flow/graphs/{name}/definition`, change
+  the definition, `PUT` it back with `base_revision`. It is validated before
+  anything changes, and rolled back when it does not start. A 409 means
+  someone else (the person at the editor) changed the graph meanwhile: read
+  it again and redo your change on top of theirs. An edge that cannot be made
+  does not refuse the definition (it is kept as an invalid edge, as at a
+  load): read `invalid_edges` in the answer, and check with `validate_only`
+  first when the edges you add must deliver.
+- `POST …/start`, `POST …/stop`, and `PUT /node-flow/flow/startup` for the
+  list of graphs loaded at start. `GET /node-flow/flow` shows every graph.
+- These operations (and adding or removing a node) are done one at a time,
+  in the order asked. Stopping answers when the graph has ended; meanwhile
+  its state is `stopping` and the other graphs run. The engine's shutdown
+  takes its turn as well: nothing goes on, or starts, after it.
+- New node types need a restart: plugin code is loaded when the engine
+  starts.
+
+A node must not touch the outside in `__init__` or `set_properties` (open a
+device, bind a port, start a connection): a definition is built to validate
+it while the present graph still runs. Acquire in `activate()`; in
+`finalize()` tell what was acquired to stop, and wait for its end in
+`wait_finalized()` ("A Node Whose End Takes Time").
 
 ## Graph Editor Settings (Node Layout)
 
@@ -593,11 +755,27 @@ and route long edges through waypoints.
 ## Node Lifecycle
 
 ```
-__init__()  →  [added to graph]  →  activate()  →  [running]  →  finalize()
-  │                                      │                            │
-  │ Define ports, properties             │ Get event loop,            │ Cancel tasks,
-  │ Subscribe callbacks                  │ start tasks,               │ close connections
-  │ NO side effects                      │ open connections           │ No super() needed
+__init__()  →  [added to graph]  →  activate()  →  [running]  →  finalize()  →  wait_finalized()
+  │                                      │                            │                │
+  │ Define ports, properties             │ Get event loop,            │ Cancel tasks,  │ (async, optional)
+  │ Subscribe callbacks                  │ start tasks,               │ tell threads   │ Return when what
+  │ NO side effects                      │ open connections           │ to stop. Does  │ was told to stop
+  │                                      │                            │ NOT wait       │ has ended
+```
+
+### One Base Class, and Interfaces Beside It
+
+A node class takes its behavior from one base class (`BaseNode`). Beside
+it, it may implement interfaces: classes that are an `ABC` with abstract
+methods only (no state, no behavior), such as `GraphReferrer` (a node that
+refers to other graphs: the flow asks it which). Do not take behavior from
+two bases. What a node uses to do its work is a member, not a base class.
+Interfaces are named for the role, without a prefix (`GraphReferrer`, as
+`Iterable` or `Loader` in Python's standard library).
+
+```python
+class GraphProxyNode(BaseNode, GraphReferrer):   # is a BaseNode; implements GraphReferrer
+    ...
 ```
 
 ## REST API Quick Reference
@@ -609,6 +787,13 @@ GET  /node-flow/capabilities                        # Engine version and feature
 GET  /node-flow/plugins                             # Loaded plugins (+ static path, rev)
 GET  /plugins/{plugin_id}/static/...                 # Plugin static files (views)
 WS   /node-flow/graphs/{graph}/inspector/ws         # Inspector (sampling, activity)
+GET    /node-flow/tokens/me                         # Who this client is: its level (and token id and name)
+GET    /node-flow/tokens                            # Token list (full; never values)
+POST   /node-flow/tokens  {"name": "...", "level": "use"}  # Issue (full); the value is in this answer only
+DELETE /node-flow/tokens/{id}                       # Revoke (full)
+PUT    /node-flow/access/anonymous-level            # What a client without a token may do (full)
+PUT    /node-flow/graphs/{graph}/hidden  {"hidden": true}  # Hide a graph from all but full (full)
+POST   /node-flow/graphs/{graph}/data-links         # A signed address for data files (use, with a token)
 GET    /node-flow/env                               # Environment value names and status (never values)
 PUT    /node-flow/env/{name}  {"value": "..."}       # Set a declared value (written to .env)
 DELETE /node-flow/env/{name}                         # Remove it

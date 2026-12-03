@@ -2,7 +2,8 @@ import argparse
 import asyncio
 import json
 import sys
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from starlette.datastructures import Headers
 from starlette.responses import FileResponse
 from starlette.staticfiles import NotModifiedResponse
@@ -26,6 +27,8 @@ import nonoha_engine.node_flow.router
 import nonoha_engine.node_flow.node_flow
 from nonoha_engine.node_flow.nodes import (
     clock_nodes,
+    data_nodes,
+    flow_nodes,
     graph_nodes,
     record_nodes,
     process_nodes,
@@ -37,14 +40,16 @@ from nonoha_core.inspection import PROTOCOL_VERSION as INSPECTOR_PROTOCOL_VERSIO
 
 from .node_flow.inspector_ws import InspectorHost
 from . import env_file
+from .access import Access, AccessError, Level, editing_list, resolve_list_path
 from .env_settings import EnvSettings
 from .node_flow.catalog import catalog as build_catalog
+from .node_flow.graph_files import GraphCipher, encrypt_flow
 from .plugin_management.plugin_host import PluginHost
 from .request_guard import RequestGuard, is_loopback_bind, is_public_name
 from .runtime_config import RuntimeConfig
 
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 logger = logging.getLogger(__name__)
 
@@ -193,10 +198,15 @@ def _engine_root(runtime_config: RuntimeConfig) -> pathlib.Path:
     return pathlib.Path(sys.argv[0]).resolve().parent
 
 
-def _plugins_path(args, engine_root_path: pathlib.Path) -> pathlib.Path:
+def _plugins_path(args, runtime_config: RuntimeConfig) -> pathlib.Path | None:
     """``--plugins``, else ``<engine root>/plugins`` (read only when it holds
-    a manifest.json)."""
-    return pathlib.Path(args.plugins_path) if args.plugins_path else engine_root_path / "plugins"
+    a manifest.json); None when the program loads only its own plugins
+    (``RuntimeConfig.external_plugins``), and then ``--plugins`` is refused."""
+    if not runtime_config.external_plugins:
+        if args.plugins_path:
+            raise SystemExit("--plugins: this program loads only the plugins it was built with")
+        return None
+    return pathlib.Path(args.plugins_path) if args.plugins_path else _engine_root(runtime_config) / "plugins"
 
 
 def _register_all_nodes(
@@ -217,6 +227,10 @@ def _register_all_nodes(
     sci_nodes.register_nodes(node_registry)
 
     node_registry.register_node("PortValuesSend", graph_nodes.PortValuesSendNode)
+    node_registry.register_node("GraphControl", flow_nodes.GraphControlNode)
+
+    node_registry.register_node("DataFileWrite", data_nodes.DataFileWriteNode)
+    node_registry.register_node("DataFileRead", data_nodes.DataFileReadNode)
 
     node_registry.register_node("Record", record_nodes.RecordNode)
     node_registry.register_node("Replay", record_nodes.ReplayNode)
@@ -246,13 +260,31 @@ async def _generate_app(
     allow_hosts: tuple[str, ...] | None = None,
     env_settings: EnvSettings | None = None,
     lan_origins: bool = True,
+    continue_on_graph_error: bool = False,
+    access: Access | None = None,
 ) -> tuple[FastAPI, bool, bool]:  # Returns app, has_editor_html, has_app_html
 
     _register_all_nodes(node_registry, plugin_host, runtime_config, plugins_path)
 
-    await node_flow_instance.load_node_flow_from_path(vnf_file_path)
+    await node_flow_instance.load_node_flow_from_path(vnf_file_path, continue_on_graph_error)
 
-    app = FastAPI()
+    if access is None:
+        access = Access(None)
+    # The API's pages load their script from a CDN, on the engine's origin: where the
+    # engine's pages keep tokens. Shown only while every client may do everything.
+    app = FastAPI(docs_url=None, redoc_url=None)
+
+    @app.get("/docs", include_in_schema=False)
+    async def get_docs():
+        if access.anonymous_level is not Level.FULL:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return get_swagger_ui_html(openapi_url="/openapi.json", title="nonoha engine")
+
+    @app.get("/redoc", include_in_schema=False)
+    async def get_redoc():
+        if access.anonymous_level is not Level.FULL:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return get_redoc_html(openapi_url="/openapi.json", title="nonoha engine")
 
     @app.get("/")
     async def get_root():
@@ -282,6 +314,8 @@ async def _generate_app(
         "inspector": {"enabled": inspector_enabled, "protocol": INSPECTOR_PROTOCOL_VERSION},
         "plugin_static": True,
         "env_settings": env_settings is not None,
+        # Graphs can be started, stopped and given a definition while the engine runs
+        "graph_control": True,
     }
 
     app.include_router(
@@ -291,6 +325,7 @@ async def _generate_app(
             capabilities=capabilities,
             plugins=plugins,
             env_settings=env_settings,
+            access=access,
         )
     )
 
@@ -342,25 +377,43 @@ async def _generate_app(
     return app, has_editor_html, has_app_html
 
 
-def command_fbc(args):
-    from nonoha_engine.file_binary_converts import file_binary_converts
+def command_encrypt_graphs(args):
+    """Encrypt every graph file of a flow folder in place with the key read from stdin."""
+    key = sys.stdin.readline().strip()
+    try:
+        cipher = GraphCipher(key)
+    except ValueError:
+        raise SystemExit("encrypt-graphs: stdin must hold the flow's key (GraphCipher.new_key())") from None
+    written = encrypt_flow(pathlib.Path(args.vnf_file_path), cipher)
+    print(f"Encrypted {len(written)} files in {args.vnf_file_path}", file=sys.stderr)
 
-    if args.command == "encode":
-        with open(args.input_file, "r", encoding="utf-8") as f:
-            text = f.read()
 
-        # start_time = time.time()
-        encoded = file_binary_converts.encode(text)
-        # end_time = time.time()
-        # logging.info(f"Encoding time: {end_time - start_time}")
-        with open(args.output_file, "wb") as f:
-            f.write(encoded)
-    elif args.command == "decode":
-        with open(args.input_file, "rb") as f:
-            data = f.read()
-        decoded = file_binary_converts.decode(data)
-        with open(args.output_file, "w", encoding="utf-8") as f:
-            f.write(decoded)
+def command_access(runtime_config: RuntimeConfig, args):
+    """The ``access`` subcommand: change the token list while no engine runs with it."""
+    path = resolve_list_path(args.access_file or runtime_config.access_file, runtime_config.app_id)
+    if path is None:
+        raise SystemExit("access: this engine has no token list (give --access-file)")
+    try:
+        with editing_list(path) as token_list:
+            match args.access_command:
+                case "issue":
+                    level = Level.parse(args.level)
+                    if level is Level.FULL and runtime_config.full_tokens:
+                        raise SystemExit("access: this program takes the full tokens it was built with only")
+                    record, token = token_list.issue(args.name, level)
+                    print(json.dumps({**record.public(), "token": token}) if args.json else token)
+                case "list":
+                    tokens = [t.public() for t in token_list.tokens]
+                    print(json.dumps(tokens) if args.json else "\n".join(f"{t['id']}  {t['level']:8}  {t['name']}" for t in tokens))
+                case "revoke":
+                    if token_list.revoke(args.token_id) is None:
+                        raise SystemExit(f"access: no token {args.token_id}")
+                case "anonymous":
+                    token_list.anonymous_level = Level.parse(args.level)
+    except AccessError as e:
+        raise SystemExit(f"access: {e.message}") from None
+    except ValueError as e:
+        raise SystemExit(f"access: {e}") from None
 
 
 async def command_catalog(runtime_config: RuntimeConfig, args):
@@ -368,9 +421,7 @@ async def command_catalog(runtime_config: RuntimeConfig, args):
     node_registry = NodeRegistry()
     plugin_host = PluginHost()
 
-    _register_all_nodes(
-        node_registry, plugin_host, runtime_config, _plugins_path(args, _engine_root(runtime_config))
-    )
+    _register_all_nodes(node_registry, plugin_host, runtime_config, _plugins_path(args, runtime_config))
 
     # Same shape as GET /node-flow/catalog/nodes
     catalog = build_catalog(node_registry)
@@ -385,22 +436,25 @@ async def command_catalog(runtime_config: RuntimeConfig, args):
     await plugin_host.finalize()
 
 
-def _warn_exposure(bind_host: str, allow_hosts: tuple[str, ...]) -> None:
-    """Say plainly when the engine can be reached and edited from elsewhere.
+def _warn_exposure(bind_host: str, allow_hosts: tuple[str, ...], anonymous_level: Level) -> None:
+    """Say plainly what a client without a token can do when the engine can be reached from elsewhere.
 
-    The engine has no authentication: whoever reaches it can edit graphs and
-    so run code. Behavior is unchanged; this only makes the exposure visible.
+    Behavior is unchanged; this only makes the exposure visible.
     """
+    if anonymous_level is Level.NONE:
+        return
+    can = {
+        Level.INTERACT: "read the visible graphs and their data files, and send values to their inputs",
+        Level.USE: "use the visible graphs (their inputs, properties, data files and environment values)",
+        Level.FULL: "edit graphs and run code on this machine",
+    }[anonymous_level]
     if bind_host not in ("127.0.0.1", "localhost", "::1"):
-        logging.warning(
-            f"Listening on {bind_host}: anyone on the same network can edit graphs "
-            "and run code on this machine (the engine has no login)."
-        )
+        logging.warning(f"Listening on {bind_host}: anyone on the same network can {can} without a token.")
     public = [h for h in allow_hosts if is_public_name(h)]
     if public:
         logging.warning(
             f"Allowed public host names ({', '.join(public)}): through a public tunnel, "
-            "anyone who knows the URL can edit graphs and run code on this machine."
+            f"anyone who knows the URL can {can} without a token."
         )
 
 
@@ -513,6 +567,15 @@ async def main(runtime_config: RuntimeConfig):
     )
 
     parser.add_argument(
+        "--on-graph-error",
+        choices=["stop", "continue"],
+        default="stop",
+        dest="on_graph_error",
+        help="When a graph of the startup list cannot be loaded: 'stop' ends the start, "
+        "'continue' starts the engine without that graph (GET /node-flow/flow says why it is missing)",
+    )
+
+    parser.add_argument(
         "--inspector",
         choices=["on", "off"],
         default=None,
@@ -546,23 +609,46 @@ async def main(runtime_config: RuntimeConfig):
         dest="env_file",
     )
 
+    parser.add_argument(
+        "--anonymous-level",
+        choices=("none", "interact", "use", "full"),
+        default=None,
+        help="What a client without a token may do (never more than the program allows; default: what it allows)",
+        dest="anonymous_level",
+    )
+
+    parser.add_argument(
+        "--access-file",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="The token list (default: the per-user folder of RuntimeConfig.app_id, else none)",
+        dest="access_file",
+    )
+
     subparsers = parser.add_subparsers(dest="subparser")
 
-    if runtime_config.includes_fbc_commands:
-        parser_fbc = subparsers.add_parser("fbc", help="VIE File Binary utils")
-        parser_fbc.add_argument(
-            "command",
-            choices=["encode", "decode"],
-            help="Command to execute",
-        )
-        parser_fbc.add_argument(
-            "input_file",
-            help="Input file to encode/decode",
-        )
-        parser_fbc.add_argument(
-            "output_file",
-            help="Output file to encode/decode",
-        )
+    access_parser = subparsers.add_parser(
+        "access",
+        help="Change the token list while no engine runs with it (a running engine: its API)",
+    )
+    access_commands = access_parser.add_subparsers(dest="access_command", required=True)
+    issue_parser = access_commands.add_parser("issue", help="Issue a token; its value is shown this once")
+    issue_parser.add_argument("name")
+    issue_parser.add_argument("--level", choices=("interact", "use", "full"), required=True)
+    issue_parser.add_argument("--json", action="store_true")
+    list_parser = access_commands.add_parser("list", help="The tokens (never their values)")
+    list_parser.add_argument("--json", action="store_true")
+    revoke_parser = access_commands.add_parser("revoke", help="Revoke a token by its id")
+    revoke_parser.add_argument("token_id")
+    anonymous_parser = access_commands.add_parser("anonymous", help="What a client without a token may do")
+    anonymous_parser.add_argument("level", choices=("none", "interact", "use", "full"))
+
+    encrypt_parser = subparsers.add_parser(
+        "encrypt-graphs",
+        help="Encrypt every graph file of a flow folder in place (the key is read from stdin)",
+    )
+    encrypt_parser.add_argument("vnf_file_path", metavar="VNF", help="The flow folder (.vnf)")
 
     catalog_parser = subparsers.add_parser(
         "catalog",
@@ -581,8 +667,11 @@ async def main(runtime_config: RuntimeConfig):
     if args.subparser == "catalog":
         await command_catalog(runtime_config, args)
         return
-    if runtime_config.includes_fbc_commands and args.subparser == "fbc":
-        command_fbc(args)
+    if args.subparser == "encrypt-graphs":
+        command_encrypt_graphs(args)
+        return
+    if args.subparser == "access":
+        command_access(runtime_config, args)
         return
 
     # === Server initialization below ===
@@ -656,10 +745,28 @@ async def main(runtime_config: RuntimeConfig):
     env_settings.load_into_process()
 
     node_registry = NodeRegistry()
-    node_flow_instance = nonoha_engine.node_flow.node_flow.NodeFlow(node_registry)
+    cipher = GraphCipher(runtime_config.graph_key) if runtime_config.graph_key else None
+    node_flow_instance = nonoha_engine.node_flow.node_flow.NodeFlow(node_registry, cipher)
     node_flow_instance.readonly = args.readonly
     if args.readonly:
         logging.info("Read-only mode enabled")
+
+    # Who may do what: the program's values are the most a start allows
+    try:
+        anonymous_level = Level.parse(runtime_config.anonymous_level)
+        if args.anonymous_level is not None:
+            anonymous_level = min(anonymous_level, Level.parse(args.anonymous_level))
+        access = Access(
+            resolve_list_path(args.access_file or runtime_config.access_file, runtime_config.app_id),
+            anonymous_level=anonymous_level,
+            full_tokens=tuple(runtime_config.full_tokens),
+            readonly=args.readonly,
+            fallback_id=runtime_config.app_id,
+        )
+        access.open()
+    except (AccessError, ValueError) as e:
+        raise SystemExit(f"Access: {getattr(e, 'message', e)}") from None
+    logging.info(f"Clients without a token: {access.anonymous_level.label}")
 
     plugin_host = PluginHost()
     inspector_enabled = (
@@ -673,7 +780,7 @@ async def main(runtime_config: RuntimeConfig):
         logging.info(f"Allowed host names: {', '.join(allow_hosts)}")
     if allow_origins:
         logging.info(f"Allowed origins: {', '.join(allow_origins)}")
-    _warn_exposure(args.host, allow_hosts)
+    _warn_exposure(args.host, allow_hosts, access.anonymous_level)
 
     # Create command queue and shutdown event for stdin monitoring
     command_queue = queue.Queue()
@@ -697,13 +804,15 @@ async def main(runtime_config: RuntimeConfig):
             pathlib.Path(args.vnf_file_path),
             plugin_host,
             runtime_config,
-            _plugins_path(args, engine_root_path),
+            _plugins_path(args, runtime_config),
             editor_html_path=editor_html_path,
             inspector_enabled=inspector_enabled,
             allow_origins=allow_origins,
             allow_hosts=allow_hosts,
             env_settings=env_settings,
             lan_origins=not is_loopback_bind(args.host),
+            continue_on_graph_error=args.on_graph_error == "continue",
+            access=access,
         )
         config = uvicorn.Config(
             app,
@@ -809,8 +918,11 @@ async def main(runtime_config: RuntimeConfig):
         logging.info("Exiting main(). See you ;)")
         logging.info("Finalizing... please wait.")
 
-        node_flow_instance.finalize()
+        # In the flow's turn (an operation under way is done first); the graphs
+        # have ended then: definitions on disk, files closed, child processes gone
+        await node_flow_instance.shut_down()
         await plugin_host.finalize()
+        access.close()
         logging.info("Finishing... please wait")
 
         await asyncio.sleep(3)

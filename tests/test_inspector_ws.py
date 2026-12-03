@@ -198,12 +198,14 @@ def test_an_unknown_output_is_404(server):
 class _Socket:
     """A WebSocket that delivers ``texts`` and records what is sent."""
 
+    scope = {"type": "websocket", "headers": []}
+
     def __init__(self, texts):
         self._texts = list(texts)
         self.sent = []
         self.closed = False
 
-    async def accept(self):
+    async def accept(self, subprotocol=None):
         pass
 
     async def receive(self):

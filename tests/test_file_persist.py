@@ -18,7 +18,8 @@ from nonoha_core.node import BaseNode, BaseNodeGraph, Edge
 from nonoha_core.port import StaticTypeInputPort, StaticTypeOutputPort
 from nonoha_core.data_type import DataType, PortValueType
 
-from nonoha_engine.node_flow.node import FileNodeGraphPersist, GraphFileExtension
+from nonoha_engine.node_flow.graph_files import GraphFiles
+from nonoha_engine.node_flow.node import FileNodeGraphPersist
 from nonoha_engine.node_flow.models import file_model
 
 
@@ -239,9 +240,9 @@ class TestGraphRoundTrip:
             with tempfile.TemporaryDirectory(suffix=".vng") as tmpdir:
                 graph_model = self._make_graph_model()
                 persist = FileNodeGraphPersist(
-                    graph_model, pathlib.Path(tmpdir), GraphFileExtension.JSON
+                    graph_model, GraphFiles(pathlib.Path(tmpdir), None)
                 )
-                persist._write_graph(persist._take_graph_snapshot())
+                await persist.save()
 
                 saved = pathlib.Path(tmpdir) / "graph.json"
                 assert saved.exists()
@@ -275,9 +276,9 @@ class TestGraphRoundTrip:
             with tempfile.TemporaryDirectory(suffix=".vng") as tmpdir:
                 graph_model = self._make_graph_model()
                 persist = FileNodeGraphPersist(
-                    graph_model, pathlib.Path(tmpdir), GraphFileExtension.JSON
+                    graph_model, GraphFiles(pathlib.Path(tmpdir), None)
                 )
-                persist._write_graph(persist._take_graph_snapshot())
+                await persist.save()
 
                 # Reload
                 saved = pathlib.Path(tmpdir) / "graph.json"
@@ -305,11 +306,120 @@ def test_graph_files_are_utf8_whatever_the_locale(tmp_path):
         edges=[],
     )
     async def save():
-        persist = FileNodeGraphPersist(model, tmp_path, GraphFileExtension.JSON)
-        persist._write_graph(persist._take_graph_snapshot())
+        persist = FileNodeGraphPersist(model, GraphFiles(tmp_path, None))
+        await persist.save()
 
     asyncio.run(save())
     raw = (tmp_path / "graph.json").read_bytes()
     assert "日本語のグラフ".encode("utf-8") in raw
     reloaded = file_model.NodeGraphModel.model_validate_json(raw.decode("utf-8"))
     assert reloaded.nodes["ノード_1"].properties["ラベル"] == "こんにちは"
+
+
+# ---------------------------------------------------------------------------
+# Saving: the order of the writes, a write that fails, a port that is away
+# ---------------------------------------------------------------------------
+
+def _one_node_model(**node) -> file_model.NodeGraphModel:
+    return file_model.NodeGraphModel(
+        properties={"v": 0},
+        nodes={"N": file_model.NodeModel(type="SampleNode", properties={}, **node)},
+        inputs={}, outputs={}, edges=[],
+    )
+
+
+def _saved(path: pathlib.Path) -> dict:
+    return json.loads((path / "graph.json").read_text(encoding="utf-8"))
+
+
+def test_a_later_save_never_lands_before_an_earlier_one(tmp_path, monkeypatch):
+    import time
+
+    write = GraphFiles.write_definition
+
+    def first_is_slow(self, text):
+        if '"v": 1' in text:
+            time.sleep(0.2)
+        write(self, text)
+
+    monkeypatch.setattr(GraphFiles, "write_definition", first_is_slow)
+
+    async def run():
+        persist = FileNodeGraphPersist(_one_node_model(), GraphFiles(tmp_path, None))
+        persist.update_graph_properties({"v": 1})
+        first = asyncio.create_task(persist.save())
+        await asyncio.sleep(0)
+        persist.update_graph_properties({"v": 2})
+        await persist.save()
+        await first
+
+    asyncio.run(run())
+    assert _saved(tmp_path)["properties"] == {"v": 2}
+
+
+def test_a_waiter_that_is_cancelled_does_not_cancel_the_write(tmp_path, monkeypatch):
+    import time
+
+    write = GraphFiles.write_definition
+
+    def first_is_slow(self, text):
+        if '"v": 1' in text:
+            time.sleep(0.2)
+        write(self, text)
+
+    monkeypatch.setattr(GraphFiles, "write_definition", first_is_slow)
+
+    async def run():
+        persist = FileNodeGraphPersist(_one_node_model(), GraphFiles(tmp_path, None))
+        persist.update_graph_properties({"v": 1})
+        waiting = asyncio.create_task(persist.save())
+        await asyncio.sleep(0.05)
+        waiting.cancel()  # as when the wait for a graph's end runs out of time
+        persist.update_graph_properties({"v": 2})
+        await persist.save()
+
+    asyncio.run(run())
+    assert _saved(tmp_path)["properties"] == {"v": 2}
+
+
+def test_a_save_that_fails_is_said_and_made_again_by_who_waits(tmp_path, monkeypatch, caplog):
+    write = GraphFiles.write_definition
+    failures = [OSError("the disk is full")]
+
+    def fails_once(self, text):
+        if failures:
+            raise failures.pop()
+        write(self, text)
+
+    monkeypatch.setattr(GraphFiles, "write_definition", fails_once)
+
+    async def run():
+        persist = FileNodeGraphPersist(_one_node_model(), GraphFiles(tmp_path, None))
+        persist.update_graph_properties({"v": 1})  # held back, then written: fails
+        await asyncio.sleep(persist._SAVE_DEBOUNCE_SECONDS + 0.1)
+        said = "the disk is full" in caplog.text
+        on_disk = (tmp_path / "graph.json").exists()
+        await persist.wait_saved()  # written again
+        return said, on_disk
+
+    assert asyncio.run(run()) == (True, False)
+    assert _saved(tmp_path)["properties"] == {"v": 1}
+
+
+def test_a_node_is_written_with_the_flags_the_graph_keeps_for_ports_it_does_not_have():
+    async def run():
+        model = _one_node_model(inputs={"away": file_model.NodeInputPortModel(dispatch_flags=[True])})
+        persist = FileNodeGraphPersist(model, GraphFiles(pathlib.Path("."), None))
+        graph = BaseNodeGraph("g", {})
+        node = SampleNode("N")  # has "values", not "away"
+        graph.add_node(node)
+        graph.keep_missing_input_flags("N", "away", [True])  # as the loader keeps them
+        # A port the node has (it made it again by itself): the port's own flags are written, not these
+        graph.keep_missing_input_flags("N", "values", [True, True])
+        graph.set_persist(persist)
+
+        persist.update_node(node)
+        return dict(model.nodes["N"].inputs)
+
+    stored = asyncio.run(run())
+    assert list(stored) == ["away"] and stored["away"].dispatch_flags == [True]  # "values" is all off: not stored

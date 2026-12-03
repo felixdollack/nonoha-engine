@@ -91,9 +91,9 @@
   <script src="nonoha-client.iife.js"></script>
   <script src="nonoha-views.iife.js"></script>
   <script>
-    const host = window.location.hostname || 'localhost';
-    const port = window.location.port || '8000';
-    const client = new NonohaClient.GraphClient(`${host}:${port}`, 'app');
+    // The engine serves this page: it is at the page's own address (also behind a relay, on port 443)
+    const gateway = window.location.host || '127.0.0.1:8000';
+    const client = new NonohaClient.GraphClient(gateway, 'app');
 
     // Canvas setup
     function setupCanvas(id) {
@@ -193,30 +193,30 @@
       }
     });
 
+    // Enable the Clock node, which starts the data pipeline, each time the socket opens
+    // (an input sent before it is open is not sent: dispatchInput returns false)
+    client.addOpenedCallback(() => {
+      client.dispatchInput({
+        portName: 'enabled',
+        values: [{ dataType: NonohaClient.PortDataType.Bool, shape: [1], array: new Uint8Array([1]) }]
+      });
+      document.getElementById('status').textContent = 'Connected';
+      document.getElementById('status').className = 'status connected';
+    });
+
+    // A connection drops (the engine restarts, a phone's screen locks, its network changes): open it again
     client.addClosedCallback(() => {
       document.getElementById('status').textContent = 'Disconnected';
       document.getElementById('status').className = 'status';
+      setTimeout(() => {
+        client.close();
+        client.connect();
+      }, 2000);
     });
 
-    client.connect();
-
-    // Enable Clock node to start the data pipeline.
-    // WebSocket needs time to complete handshake after connect(),
-    // so we retry until the send succeeds.
-    function enableClock() {
-      try {
-        client.dispatchInput({
-          portName: 'enabled',
-          values: [{ dataType: NonohaClient.PortDataType.Bool, shape: [1], array: new Uint8Array([1]) }]
-        });
-        document.getElementById('status').textContent = 'Connected';
-        document.getElementById('status').className = 'status connected';
-      } catch (e) {
-        // Socket not ready yet — retry
-        setTimeout(enableClock, 200);
-      }
-    }
-    setTimeout(enableClock, 500);
+    // The socket takes the engine's token when it opens: learn first how the engine wants to be
+    // talked to (and take the token nonoha Hub hands over in this page's address)
+    NonohaClient.prepareEngine(gateway).finally(() => client.connect());
 
     // Controls
     const F32 = NonohaClient.PortDataType.Float32;

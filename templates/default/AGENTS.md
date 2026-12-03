@@ -44,14 +44,24 @@ communication; `nonoha-views.iife.js` (global `NonohaViews`) shows plugin views.
 Key API methods (via `NonohaClient` global):
 
 ```javascript
-const client = new NonohaClient.GraphClient(`${host}:${port}`, 'app');
-client.connect();
+// The engine serves the app: its address is the page's own (location.host, also behind a relay).
+const gateway = location.host;
+const client = new NonohaClient.GraphClient(gateway, 'app');
 client.addOutputCallback((data) => { /* data.portName, data.values */ });
 // One port; outputs are sent when they change, so `current` starts from the value it holds now.
 client.subscribeOutput('name', (values) => { /* ... */ }, { current: true });
-client.addClosedCallback((wasClean) => { /* reconnect logic */ });
+// Inputs the graph needs at start: send them when the socket opens.
+client.addOpenedCallback(() => { /* client.dispatchInput(...) */ });
+// A connection drops (the engine restarts, a phone's screen locks): open it again.
+client.addClosedCallback(() => setTimeout(() => { client.close(); client.connect(); }, 2000));
+// Before any socket: takes the token nonoha Hub hands over in the page's address.
+NonohaClient.prepareEngine(gateway).finally(() => client.connect());
+// Returns false (and sends nothing) while the socket is not open.
 client.dispatchInput({ portName: 'name', values: [{ dataType, shape, array }] });
 ```
+
+Requests of your own go through `NonohaClient.engineFetch(gateway, path)`, which adds the
+token. Show text that comes from inputs with `textContent`, never as HTML.
 
 ### Custom Views (ES modules)
 
@@ -104,10 +114,11 @@ export default {
 Show views in the app (`flows/default.vnf/app/` loads both IIFEs):
 
 ```js
-const gateway = `${location.hostname}:${location.port}`
+const gateway = location.host
 const graph = new NonohaClient.GraphClient(gateway, 'app')
-graph.connect()
-NonohaClient.fetchPlugins(gateway)
+NonohaClient.prepareEngine(gateway)
+  .finally(() => graph.connect())
+  .then(() => NonohaClient.fetchPlugins(gateway))
   .then(plugins => NonohaViews.loadViewCatalog({
     plugins,
     staticUrl: (plugin, path) => NonohaClient.pluginStaticUrl(gateway, plugin, path),
@@ -143,9 +154,16 @@ settings) while it runs. Values that differ per machine but are not secret
 
 ### Access
 
-The engine has no login. It refuses requests from other web sites and
-rebound host names; tunnels and VPN host names need `--allow-host NAME`.
-With `--host 0.0.0.0` anyone on the network can edit graphs and run code.
+Without a token list, anyone who reaches the engine may do everything: with
+`--host 0.0.0.0`, anyone on the network can edit graphs and run code. With
+one (nonoha Hub: the workspace's Access section; `nonoha ws access`), a
+client needs a token, and each token has a level: `interact` (read the
+visible graphs, send and receive values, store nothing), `use` (also write
+graph properties, data files and environment values) or `full` (everything).
+A graph marked hidden is seen by `full` clients only: put what other clients
+must not see there. The engine also refuses requests from other web sites
+and rebound host names; tunnels and VPN host names need `--allow-host NAME`.
+Details: "Access" in `nonoha-engine/AGENTS.md`.
 
 ## Key Files
 

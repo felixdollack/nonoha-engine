@@ -82,3 +82,64 @@ def test_output_that_is_not_utf8_does_not_stop_the_reader(tmp_path):
     asyncio.run(run())
     assert codes == [0]
     assert "�" in lines[0] and "after" in lines and lines[-1] == "end"
+
+
+# A child that holds a port: bound means the port was free when it started
+_HOLDS_A_PORT = (
+    "import socket, sys, time\n"
+    "held = socket.socket()\n"
+    "try:\n"
+    "    held.bind(('127.0.0.1', int(sys.argv[1])))\n"
+    "except OSError:\n"
+    "    print('busy', flush=True)\n"
+    "    sys.exit(3)\n"
+    "held.listen()\n"
+    "print('bound', flush=True)\n"
+    "time.sleep(600)\n"
+)
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_finalize_tells_the_process_to_stop_and_the_wait_returns_when_it_has_left(tmp_path):
+    """finalize() does not wait for the child (the event loop goes on);
+    wait_finalized() returns when it has left: what it held is free."""
+    import socket
+    import sys
+    import time
+
+    script = tmp_path / "child.py"
+    script.write_text(_HOLDS_A_PORT, encoding="utf-8")
+    port = _free_port()
+    lines: list[str] = []
+
+    async def run():
+        node = ProcessNode("p")
+        node.set_properties({"command": sys.executable, "arguments": f"{script} {port}"})
+        node.outputs["stdout"].subscribe(1, lambda v: lines.append(str(v[0][0])))
+        node._do_activate()
+        node.inputs["start"].dispatch([np.array([True])])
+        deadline = time.monotonic() + 15
+        while not lines and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+
+        joined: list[int] = []
+        worker = node._supervisor._worker_thread
+        join = worker.join
+        worker.join = lambda *args: (joined.append(1), join(*args))[1]
+        node._do_finalize()
+        in_finalize = list(joined)
+        await node.wait_finalized()
+        return in_finalize, joined
+
+    in_finalize, joined = asyncio.run(run())
+    assert lines == ["bound"]
+    assert in_finalize == [] and joined == [1]
+    with socket.socket() as again:
+        again.bind(("127.0.0.1", port))  # the child has left: the port is free

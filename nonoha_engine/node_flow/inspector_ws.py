@@ -31,6 +31,8 @@ from starlette.websockets import WebSocketDisconnect
 
 from nonoha_core.inspection import Inspector, InspectorFull, Limits
 
+from ..access import accept_websocket
+
 logger = logging.getLogger(__name__)
 
 CLOSE_DISABLED = 4403
@@ -144,7 +146,7 @@ class InspectorHost:
         )
 
     async def handle(self, websocket: WebSocket, graph_name: str) -> None:
-        await websocket.accept()
+        await accept_websocket(websocket)
         inspector = self.inspector
         if inspector is None:
             await websocket.close(code=CLOSE_DISABLED)

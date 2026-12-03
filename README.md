@@ -100,10 +100,18 @@ Options:
   --allow-host NAME     Accept this Host name (tunnels, VPN or company DNS names). Repeatable
   --allow-origin ORIGIN Accept requests from pages at this origin (e.g. https://dash.example.com). Repeatable
   --env-file PATH       The .env file with this deployment's environment values
+  --access-file PATH    The token list (who may use the engine; see AGENTS.md "Access")
+  --anonymous-level L   What a client without a token may do: none, interact, use or full (never more than the program allows)
   --log-level LEVEL     Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
   --debug-save-log      Save logs to file for debugging
   --version             Show version information
   --help                Show help message
+
+Subcommands:
+  access issue NAME --level interact|use|full [--json]   Issue a token (engine stopped; its value is shown once)
+  access list [--json] | revoke ID | anonymous none|interact|use|full
+  encrypt-graphs VNF    Encrypt a flow's graph files in place (the key on stdin)
+  catalog -o FILE       Write the node catalog as JSON
 ```
 
 ## Tips
@@ -146,8 +154,9 @@ uv run python main.py --debug-save-log
 ```sh
 uv sync
 
-# Run all tests with showing output
-uv run pytest tests -s
+# Run all tests with showing output; PYTHONWARNDEFAULTENCODING=1 (as CI) fails
+# every text open() without an encoding
+PYTHONWARNDEFAULTENCODING=1 uv run pytest tests -s
 ```
 
 ### Run Specific Test File
@@ -339,7 +348,7 @@ nonoha-engine/
 ├── packages/               # Submodule packages
 │   ├── nonoha-core/        # Core node definitions (submodule)
 │   └── sci-nodes/          # scipy-dependent nodes (submodule)
-├── templates/              # Workspace templates (copied by nonoha-hub)
+├── templates/              # Workspace templates (copied into new workspaces)
 │   └── default/            # Default template (plugins, flows, app)
 ├── tests/                  # Test suite
 ├── docs/                   # Documentation

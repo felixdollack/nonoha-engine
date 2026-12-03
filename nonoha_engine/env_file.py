@@ -1,6 +1,7 @@
 """The ``.env`` file: where a deployment keeps its environment values.
 
-Grammar (a common dotenv subset; the Hub and CLI implement the same):
+Grammar (a common dotenv subset; other programs that read or write the file
+follow the same):
 
 - blank lines and lines starting with ``#`` are kept as they are
 - ``[export ]NAME=VALUE`` with ``NAME`` matching ``[A-Za-z_][A-Za-z0-9_]*``
@@ -19,8 +20,9 @@ from __future__ import annotations
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
+
+from .files import replace_file
 
 _LINE = re.compile(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)")
 _ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "t": "\t"}
@@ -124,23 +126,7 @@ def write_value(path: Path, name: str, value: str | None) -> bool:
     if new_text == text:
         return False
     try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # A new, uniquely named file (O_EXCL; 0600 on POSIX): never a
-        # leftover of a crashed writer, never shared with another writer
-        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(new_text.encode("utf-8"))
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+        replace_file(path, new_text.encode("utf-8"), private=True)
     except OSError as e:
         raise EnvFileError(f"Cannot write {path}: {e.strerror or e}") from None
     return True

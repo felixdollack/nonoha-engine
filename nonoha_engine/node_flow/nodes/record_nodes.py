@@ -135,11 +135,14 @@ class RecordNode(BaseNode):
         self._activated.set()
 
     def finalize(self):
+        # Tell the save worker to end; wait_finalized waits for it
         self._quit_save.set()
         self._activated.set()
 
+    async def wait_finalized(self):
+        """The save worker has ended: the file is closed."""
         if self._save_worker_thread is not None:
-            self._save_worker_thread.join()
+            await asyncio.to_thread(self._save_worker_thread.join)
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
         # ── Phase 1: Parse (local variables only, no self mutation) ──
@@ -770,10 +773,14 @@ class RotatingRecordNode(BaseNode):
         self._dispatch_status(RecordingStatus.STOPPED)
 
     def finalize(self):
+        # Tell the save worker to end; wait_finalized waits for it
         self._quit_save.set()
         self._activated.set()
+
+    async def wait_finalized(self):
+        """The save worker has ended: the file is closed."""
         if self._save_worker_thread is not None:
-            self._save_worker_thread.join()
+            await asyncio.to_thread(self._save_worker_thread.join)
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
         # ── Phase 1: Parse (local variables only, no self mutation) ──

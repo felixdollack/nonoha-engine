@@ -30,7 +30,7 @@ agreement, contact VIE before submitting.*
 
 1. Fork the repository and create a branch.
 2. Make your change and add tests.
-3. Ensure `uv run pytest tests` passes.
+3. Ensure `PYTHONWARNDEFAULTENCODING=1 uv run pytest tests` passes (CI runs it so: a text `open()` without an encoding fails).
 4. Open a pull request (the template will guide you).
 
 ## Coding guidelines for changes

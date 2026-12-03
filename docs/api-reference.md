@@ -33,12 +33,181 @@ Get API information and available endpoints.
 ### Graph Management
 
 #### GET /node-flow/graphs
-Get list of available graphs.
+Get list of the graphs that run now.
 
 **Response:**
 ```json
 ["graph1", "graph2", "main_graph"]
 ```
+
+### Graphs While the Engine Runs
+
+Graphs can be started, stopped and given another definition without
+restarting the engine (`GET /node-flow/capabilities` → `"graph_control":
+true`). Two things are kept apart:
+
+- **what runs now**: changed by `start`, `stop` and by putting a definition;
+- **the startup list** (`flow.json`): the graphs loaded when the engine
+  starts, changed only by `PUT /node-flow/flow/startup`.
+
+While the engine runs, it is the only writer of `flow.json` and of the graph
+files: change them through these routes, never by editing the files.
+A read-only engine (`--readonly`) starts and stops graphs but writes nothing:
+putting a definition and changing the startup list are refused (403).
+
+A refusal of the routes of this section has `detail: {"message": "...",
+"details": ["...", ...]}` (the node routes further down answer with `detail`
+as text).
+
+**One at a time.** Starting, stopping, putting a definition, changing the
+startup list, and adding or removing a node of a running graph are done one
+at a time, in the order they were asked for. Stopping waits until the graph
+has ended (its nodes have let go of what they held, its definition is on
+disk), and the answer comes then; nothing is started before that. The other
+graphs run meanwhile: the event loop is never held up for an end. A graph
+that does not end within 60 seconds fails the operation (500), and what
+would have been started after it is not started. The engine's own shutdown
+takes its turn too: what was asked for before it is done first, and what is
+asked for after it is refused (503).
+
+**References.** A graph runs only while the graphs it refers to run (a
+GraphProxy's target), and those are not exchanged under it:
+
+| Operation | Rule |
+| --- | --- |
+| Engine start | The startup list is loaded in its order: a graph listed before a graph it refers to, or whose target is not listed, does not start (its error names the graph) |
+| `start` | 422 when a graph it refers to does not run (`details` says which) |
+| `stop`, `PUT …/definition` of a running graph | 409 while graphs that run refer to it (`details` lists them): stop those first. `validate_only` is not refused |
+| A reference to the graph itself, or in a circle | 422 |
+
+The nodes, edges and ports of a graph that others refer to can still be
+changed one by one while it runs. A GraphProxy's ports follow its target's:
+an edge at a port the target no longer has stays in the referring graph as
+an invalid edge (its definition is not rewritten) and delivers again when a
+port of that name is back.
+
+What the engine knows of a graph's references is what its nodes' properties
+say. Two things follow:
+
+- The startup list is not held to the definitions (they change after it): a
+  listed graph that refers to a graph that is not listed does not load when
+  the engine starts, and the error names the graph it refers to.
+- A target name that reaches a GraphProxy as a value (its `@graph_name`
+  port) is a reference only from the moment it arrives: the graph named must
+  run by then, and no start is ordered by it. Give `graph_name` as a
+  property where the order of a start must not matter.
+
+#### GET /node-flow/flow
+Every graph of the flow: the startup list, the running graphs and the
+definitions on disk.
+
+```json
+{
+  "readonly": false,
+  "loading": false,
+  "graphs": [
+    {"name": "main", "state": "running", "startup": true, "error": null,
+     "operation": {"operation": "put", "ok": true, "at": 1795272556.1}},
+    {"name": "scene2", "state": "stopped", "startup": false, "error": null, "operation": null},
+    {"name": "broken", "state": "failed", "startup": true, "error": "Unknown node type ...", "operation": null}
+  ]
+}
+```
+
+`state`: `running`, `stopping` (it was taken out and its end is waited
+for), `stopped`, or `failed` (it should run but did not load, or did not
+end; `error` says why). `operation`: the graph's last operation and how it
+ended.
+`loading`: the engine is still loading the startup list, so graphs yet to
+come are listed as `stopped` (a node sees this state when its graph is loaded
+before others).
+
+With `--on-graph-error continue`, a graph of the startup list that cannot be
+loaded does not stop the start: it is listed as `failed`. The default
+(`stop`) ends the start, as before.
+
+#### PUT /node-flow/flow/startup
+Replace the startup list, in this order. What runs now does not change.
+
+```json
+{"graphs": ["main", "scene2"]}
+```
+
+422 when a name has no definition; 403 when the engine is read-only.
+
+#### GET /node-flow/graphs/{graph_name}/definition
+The graph's definition (the running graph's, else the file's) with its
+revision.
+
+```json
+{"name": "main", "state": "running", "revision": "3f1c0a9d2b7e4c15", "definition": {"properties": {}, "nodes": {}, "inputs": {}, "outputs": {}, "edges": []}}
+```
+
+`state` is the graph's state as in `GET /node-flow/flow` (`running`,
+`stopping`, `stopped` or `failed`).
+
+#### PUT /node-flow/graphs/{graph_name}/definition
+Give the graph a definition: a new graph, or another definition for one that
+exists.
+
+```json
+{
+  "definition": {"properties": {}, "nodes": {}, "inputs": {}, "outputs": {}, "edges": []},
+  "base_revision": "3f1c0a9d2b7e4c15",
+  "editor_models": {"nonoha-editor": {"settings": {"nodes": {}}}},
+  "validate_only": false,
+  "start": true
+}
+```
+
+- The definition is **built first**, while the present graph still runs:
+  every node is made, every edge connected. One that does not build (unknown
+  node type, a property a node refuses) changes nothing: 422 with the
+  reasons. `validate_only` stops here.
+- An edge that cannot be made does not stop it, as at a load: it is kept as
+  an invalid edge (a rescue for when its port is there again, as after a
+  plugin's update) and logged. The answer lists such edges, also with
+  `validate_only`: `"invalid_edges": [{"source", "target", "why"}]`. An edge
+  from an input of the graph to an output of it is no kind of edge: it is
+  listed and not kept. An edge listed twice is kept once.
+- `base_revision` is the revision the definition was made from (from `GET
+  …/definition`). When the graph has another revision by now, nothing is done
+  (409, `details` holds the current revision): read it again and make the
+  change again. Required when the graph has a definition; omit it for a new
+  graph.
+- A running graph that graphs which run refer to is not replaced (409,
+  `details` lists them): stop those first.
+- Then the present graph is stopped and has ended, the files are written and
+  the new graph is started. When it does not start, the earlier definition
+  is put back and started again (500 says so). When the present graph does
+  not end (in time, or its last save fails), nothing of the new definition
+  is written or started: the graph is stopped (500 says so).
+- `editor_models` are written with the definition, so a layout never belongs
+  to another definition.
+- `start: false` writes the definition of a graph that is not running without
+  starting it. A new graph is not put on the startup list.
+- The graph's data folder is not touched.
+
+The response has the `state`, the `revision` after the start (nodes may
+change their properties while starting) and the `invalid_edges`.
+
+Connections to the graph's endpoint are closed with code 1012 when it is
+replaced or stopped: connect again (the ports may be other ones). While
+the graph is replaced it is not there (from the 1012 until the new graph
+runs): a connection made in between is refused, so try again.
+
+#### POST /node-flow/graphs/{graph_name}/start
+Start a graph from its definition on disk. 409 when it runs already, 422
+when it does not load (also when a graph it refers to does not run).
+
+#### POST /node-flow/graphs/{graph_name}/stop
+Stop a running graph; the answer comes when it has ended. Its definition and
+the startup list stay as they are. 404 when it is not running, 409 while
+graphs that run refer to it, 500 when it does not end in time (it is stopped
+then, but what its nodes held may not be free).
+
+Not offered while the engine runs: renaming and deleting graph folders, and
+replacing plugin code (stop the engine for those).
 
 #### GET /node-flow/graphs/{graph_name}/properties
 Get graph properties.
@@ -134,6 +303,10 @@ Create a new node in the graph.
 }
 ```
 
+A node that does not take its `properties` is not kept: 400 with the reason
+(for example a GraphProxy whose `graph_name` is not a running graph). 404
+when the graph does not run or the type is not known.
+
 #### GET /node-flow/graphs/{graph_name}/nodes/{node_name}
 Get node details.
 
@@ -144,7 +317,9 @@ Get node details.
 **Response:** Same as POST response
 
 #### DELETE /node-flow/graphs/{graph_name}/nodes/{node_name}
-Delete a node from the graph.
+Delete a node from the graph. The answer comes when the node has ended (it
+has let go of what it held). 404 when the graph does not run or has no such
+node; 500 when the node does not end in time.
 
 **Parameters:**
 - `graph_name` (path): Name of the graph
