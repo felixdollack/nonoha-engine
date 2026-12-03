@@ -49,7 +49,7 @@ from .request_guard import RequestGuard, is_loopback_bind, is_public_name
 from .runtime_config import RuntimeConfig
 
 
-__version__ = "1.3.0.dev1"
+__version__ = "1.3.0"
 
 logger = logging.getLogger(__name__)
 

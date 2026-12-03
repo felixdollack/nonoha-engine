@@ -1,6 +1,6 @@
 [project]
 name = "nonoha-engine"
-version = "1.3.0.dev1"
+version = "1.3.0"
 description = "nonoha visual node engine"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE", "COMMERCIAL-LICENSE.md", "COMMERCIAL-LICENSE_ja.md"]

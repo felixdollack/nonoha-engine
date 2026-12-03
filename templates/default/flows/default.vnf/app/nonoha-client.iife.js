@@ -1,4 +1,4 @@
-/*! nonoha-client-js 1.1.0 | Apache-2.0 */
+/*! nonoha-client-js 1.2.0 | Apache-2.0 */
 "use strict";
 var NonohaClient = (() => {
   var __defProp = Object.defineProperty;
@@ -22,6 +22,7 @@ var NonohaClient = (() => {
   // src/index.ts
   var index_exports = {};
   __export(index_exports, {
+    ACCESS_LEVELS: () => ACCESS_LEVELS,
     DataClient: () => DataClient,
     EnvError: () => EnvError,
     GraphClient: () => GraphClient,
@@ -31,15 +32,27 @@ var NonohaClient = (() => {
     PortDataType: () => PortDataType,
     SampleFlag: () => SampleFlag,
     clearEnv: () => clearEnv,
+    dataFileUrl: () => dataFileUrl,
+    engineAuthorization: () => engineAuthorization,
+    engineFetch: () => engineFetch,
+    engineToken: () => engineToken,
+    engineWebSocket: () => engineWebSocket,
+    fetchAccessMe: () => fetchAccessMe,
     fetchEngineCapabilities: () => fetchEngineCapabilities,
     fetchEnvStatus: () => fetchEnvStatus,
     fetchPlugins: () => fetchPlugins,
+    forgetEngineToken: () => forgetEngineToken,
     graphDataClient: () => graphDataClient,
+    httpBase: () => httpBase,
+    levelAtLeast: () => levelAtLeast,
     makeGraphEndpoint: () => makeGraphEndpoint,
     nameToPortDataType: () => nameToPortDataType,
     parsePortValuesBytes: () => parsePortValuesBytes,
     pluginStaticUrl: () => pluginStaticUrl,
-    setEnv: () => setEnv
+    prepareEngine: () => prepareEngine,
+    setEngineToken: () => setEngineToken,
+    setEnv: () => setEnv,
+    wsBase: () => wsBase
   });
 
   // src/types.ts
@@ -200,8 +213,8 @@ var NonohaClient = (() => {
           const stringData = textDecoder.decode(
             new Uint8Array(dataView.buffer, dataView.byteOffset + offset, dataSize)
           );
-          const parts = stringData.split("\0");
-          const strings = parts.slice(0, -1);
+          const parts2 = stringData.split("\0");
+          const strings = parts2.slice(0, -1);
           shape[0] = elementSize ? strings.length / elementSize : 0;
           values.push({ dataType, shape, array: strings });
           break;
@@ -212,6 +225,163 @@ var NonohaClient = (() => {
     return [values, offset];
   }
 
+  // src/gateway.ts
+  function parts(engineGatewayUrl) {
+    const origin = /^(https?):\/\/([^/]+)\/*$/.exec(engineGatewayUrl);
+    if (origin) return { secure: origin[1] === "https", host: origin[2] };
+    const page = globalThis.location;
+    return { secure: page?.protocol === "https:" && page.host === engineGatewayUrl, host: engineGatewayUrl };
+  }
+  function httpBase(engineGatewayUrl) {
+    const { secure, host } = parts(engineGatewayUrl);
+    return `${secure ? "https" : "http"}://${host}`;
+  }
+  function wsBase(engineGatewayUrl) {
+    const { secure, host } = parts(engineGatewayUrl);
+    return `${secure ? "wss" : "ws"}://${host}`;
+  }
+
+  // src/engine.ts
+  var ACCESS_LEVELS = ["none", "interact", "use", "full"];
+  function levelAtLeast(level, needed) {
+    return ACCESS_LEVELS.indexOf(level) >= ACCESS_LEVELS.indexOf(needed);
+  }
+  var STORE_KEY = "nonoha.engine-tokens";
+  var FRAGMENT_KEY = "nonoha-token";
+  var accessOf = /* @__PURE__ */ new Map();
+  var knownAccess = /* @__PURE__ */ new Map();
+  var pageTokens = /* @__PURE__ */ new Map();
+  function storage() {
+    try {
+      return globalThis.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+  function readStore() {
+    try {
+      const parsed = JSON.parse(storage()?.getItem(STORE_KEY) ?? "{}");
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  function writeStore(tokens) {
+    try {
+      storage()?.setItem(STORE_KEY, JSON.stringify(tokens));
+    } catch {
+    }
+  }
+  function tokenKey(engineGatewayUrl) {
+    const base = httpBase(engineGatewayUrl);
+    return `${base} ${knownAccess.get(base)?.id ?? ""}`;
+  }
+  function prepareEngine(engineGatewayUrl) {
+    const base = httpBase(engineGatewayUrl);
+    let pending = accessOf.get(base);
+    if (pending === void 0) {
+      pending = readAccess(base);
+      accessOf.set(base, pending);
+    }
+    return pending;
+  }
+  async function readAccess(base) {
+    let access = null;
+    try {
+      const res = await fetch(`${base}/node-flow/capabilities`);
+      if (res.ok) access = (await res.json()).access ?? null;
+    } catch {
+    }
+    knownAccess.set(base, access);
+    takeFragmentToken(base);
+    return access;
+  }
+  function takeFragmentToken(base) {
+    const location = globalThis.location;
+    if (!location || location.origin !== base) return;
+    const fragment = new URLSearchParams(location.hash.replace(/^#/, ""));
+    const token = fragment.get(FRAGMENT_KEY);
+    if (!token) return;
+    setEngineToken(base, token);
+    fragment.delete(FRAGMENT_KEY);
+    const rest = fragment.toString();
+    const history = globalThis.history;
+    history?.replaceState(history.state, "", `${location.pathname}${location.search}${rest ? `#${rest}` : ""}`);
+  }
+  function engineToken(engineGatewayUrl) {
+    const key = tokenKey(engineGatewayUrl);
+    return pageTokens.get(key) ?? readStore()[key] ?? null;
+  }
+  function setEngineToken(engineGatewayUrl, token, remember = true) {
+    const key = tokenKey(engineGatewayUrl);
+    const stored = readStore();
+    if (remember) {
+      pageTokens.delete(key);
+      writeStore({ ...stored, [key]: token });
+    } else {
+      pageTokens.set(key, token);
+      if (key in stored) {
+        delete stored[key];
+        writeStore(stored);
+      }
+    }
+  }
+  function forgetEngineToken(engineGatewayUrl) {
+    const key = tokenKey(engineGatewayUrl);
+    pageTokens.delete(key);
+    const stored = readStore();
+    if (key in stored) {
+      delete stored[key];
+      writeStore(stored);
+    }
+  }
+  function engineAuthorization(engineGatewayUrl) {
+    const token = engineToken(engineGatewayUrl);
+    return token === null ? null : `Bearer ${token}`;
+  }
+  function withToken(init, token) {
+    if (token === null) return init;
+    const headers = new Headers(init?.headers);
+    headers.set("Authorization", `Bearer ${token}`);
+    return { ...init, headers };
+  }
+  async function engineFetch(engineGatewayUrl, path, init) {
+    await prepareEngine(engineGatewayUrl);
+    const token = engineToken(engineGatewayUrl);
+    const res = await fetch(`${httpBase(engineGatewayUrl)}${path}`, withToken(init, token));
+    if (res.status === 401 && token !== null) forgetEngineToken(engineGatewayUrl);
+    return res;
+  }
+  function engineWebSocket(engineGatewayUrl, path, Impl = WebSocket) {
+    const token = engineToken(engineGatewayUrl);
+    const url = `${wsBase(engineGatewayUrl)}${path}`;
+    return token === null ? new Impl(url) : new Impl(url, ["nonoha", `nonoha.token.${token}`]);
+  }
+  async function fetchAccessMe(engineGatewayUrl) {
+    const res = await engineFetch(engineGatewayUrl, "/node-flow/tokens/me");
+    if (res.status === 404) return { level: "full", id: null, name: null, rejected: false };
+    if (!res.ok) throw new Error(`tokens/me: HTTP ${res.status}`);
+    return await res.json();
+  }
+  function dataPath(path) {
+    return path.split("/").map(encodeURIComponent).join("/");
+  }
+  async function dataFileUrl(engineGatewayUrl, graphName, path, seconds = 3600) {
+    await prepareEngine(engineGatewayUrl);
+    const base = httpBase(engineGatewayUrl);
+    if (engineToken(engineGatewayUrl) === null) {
+      return `${base}/node-flow/graphs/${encodeURIComponent(graphName)}/data/${dataPath(path)}?raw`;
+    }
+    const res = await engineFetch(engineGatewayUrl, `/node-flow/graphs/${encodeURIComponent(graphName)}/data-links`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, seconds })
+    });
+    if (!res.ok) throw new Error(`data link: HTTP ${res.status}`);
+    const { url } = await res.json();
+    return `${base}${url}`;
+  }
+
   // src/graph-client.ts
   var GraphClient = class {
     constructor(engineGatewayUrl, graphName) {
@@ -220,6 +390,7 @@ var NonohaClient = (() => {
       /** Per output port; lists are replaced on change, so delivery never allocates. */
       this.portCallbacks = /* @__PURE__ */ new Map();
       this.onClosedCallbacks = [];
+      this.onOpenedCallbacks = [];
       this.textDecoder = new TextDecoder();
       this.textEncoder = new TextEncoder();
       this.outputBuffers = /* @__PURE__ */ new Map();
@@ -229,8 +400,7 @@ var NonohaClient = (() => {
     // --- WebSocket ---
     connect() {
       if (this.endpointSocket) return;
-      const url = `ws://${this.engineGatewayUrl}/node-flow/graphs/${this.graphName}/endpoint/ws`;
-      const socket = new WebSocket(url);
+      const socket = engineWebSocket(this.engineGatewayUrl, `/node-flow/graphs/${this.graphName}/endpoint/ws`);
       socket.binaryType = "arraybuffer";
       socket.onmessage = (event) => {
         const arrayBuffer = event.data;
@@ -257,9 +427,12 @@ var NonohaClient = (() => {
           }
         }
       };
+      socket.onopen = () => {
+        for (let i = 0; i < this.onOpenedCallbacks.length; ++i) this.onOpenedCallbacks[i]();
+      };
       socket.onclose = (event) => {
         for (let i = 0; i < this.onClosedCallbacks.length; ++i) {
-          this.onClosedCallbacks[i](event.wasClean);
+          this.onClosedCallbacks[i](event.wasClean, event.code, event.reason);
         }
       };
       this.endpointSocket = socket;
@@ -269,10 +442,20 @@ var NonohaClient = (() => {
       this.endpointSocket.close();
       this.endpointSocket = null;
     }
+    /** Whether the socket is open: an input sent now is handed to it. */
+    get connected() {
+      return this.endpointSocket !== null && this.endpointSocket.readyState === 1;
+    }
+    /**
+     * Sends one input. False when nothing was sent because the socket is not open (none, opening, closing or closed):
+     * not being connected is an outcome, not a mistake, and why the socket closed comes with the closed callbacks. True:
+     * handed to the open socket, not that it arrived. An input that cannot be serialized throws.
+     */
     dispatchInput(input) {
-      if (!this.endpointSocket) return;
-      const buffer = this.serializePortData(input);
-      this.endpointSocket.send(buffer);
+      const socket = this.endpointSocket;
+      if (!socket || socket.readyState !== 1) return false;
+      socket.send(this.serializePortData(input));
+      return true;
     }
     addOutputCallback(callback) {
       this.onOutputCallbacks.push(callback);
@@ -321,11 +504,16 @@ var NonohaClient = (() => {
     addClosedCallback(callback) {
       this.onClosedCallbacks.push(callback);
     }
+    addOpenedCallback(callback) {
+      this.onOpenedCallbacks.push(callback);
+    }
     // --- REST API ---
     /** The value an output port holds now; [] while it has none (the engine sends an empty body). */
     async fetchOutputValues(portName) {
-      const url = `http://${this.engineGatewayUrl}/node-flow/graphs/${encodeURIComponent(this.graphName)}/outputs/${encodeURIComponent(portName)}/values`;
-      const res = await fetch(url);
+      const res = await engineFetch(
+        this.engineGatewayUrl,
+        `/node-flow/graphs/${encodeURIComponent(this.graphName)}/outputs/${encodeURIComponent(portName)}/values`
+      );
       if (!res.ok) throw new Error(`Failed to fetch output values for '${portName}': ${res.status}`);
       const buf = await res.arrayBuffer();
       if (buf.byteLength === 0) return [];
@@ -522,7 +710,7 @@ var NonohaClient = (() => {
 
   // src/capabilities.ts
   async function fetchEngineCapabilities(engineGatewayUrl, init) {
-    const res = await fetch(`http://${engineGatewayUrl}/node-flow/capabilities`, init);
+    const res = await engineFetch(engineGatewayUrl, "/node-flow/capabilities", init);
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`capabilities: HTTP ${res.status}`);
     return await res.json();
@@ -530,7 +718,7 @@ var NonohaClient = (() => {
 
   // src/plugin-client.ts
   async function fetchPlugins(engineGatewayUrl) {
-    const res = await fetch(`http://${engineGatewayUrl}/node-flow/plugins`);
+    const res = await engineFetch(engineGatewayUrl, "/node-flow/plugins");
     if (res.status === 404) return [];
     if (!res.ok) throw new Error(`plugins: HTTP ${res.status}`);
     return await res.json();
@@ -540,7 +728,7 @@ var NonohaClient = (() => {
     const folder = plugin.static.endsWith("/") ? plugin.static : `${plugin.static}/`;
     const file = path.replace(/^\.?\//, "").split("/").map(encodeURIComponent).join("/");
     const rev = plugin.rev ? `?rev=${encodeURIComponent(plugin.rev)}` : "";
-    return `http://${engineGatewayUrl}${folder}${file}${rev}`;
+    return `${httpBase(engineGatewayUrl)}${folder}${file}${rev}`;
   }
 
   // src/inspector-client.ts
@@ -639,8 +827,11 @@ var NonohaClient = (() => {
     }
     open() {
       const Impl = this.WebSocketImpl ?? WebSocket;
-      const url = `ws://${this.engineGatewayUrl}/node-flow/graphs/${encodeURIComponent(this.graphName)}/inspector/ws`;
-      const socket = new Impl(url);
+      const socket = engineWebSocket(
+        this.engineGatewayUrl,
+        `/node-flow/graphs/${encodeURIComponent(this.graphName)}/inspector/ws`,
+        Impl
+      );
       socket.binaryType = "arraybuffer";
       this.socket = socket;
       this.setStatus({ state: "connecting", reasons: [] });
@@ -972,8 +1163,9 @@ var NonohaClient = (() => {
       this.engineGatewayUrl = engineGatewayUrl;
       this.basePath = basePath.endsWith("/") ? basePath.slice(0, -1) : basePath;
     }
+    /** The route of `path` in the data root (requests go through `engineFetch`). */
     buildUrl(path, raw) {
-      const base = `http://${this.engineGatewayUrl}${this.basePath}/`;
+      const base = `${this.basePath}/`;
       if (!path) {
         return raw ? `${base}?raw` : base;
       }
@@ -982,7 +1174,7 @@ var NonohaClient = (() => {
       return raw ? `${url}?raw` : url;
     }
     async fetchPath(path) {
-      const response = await fetch(this.buildUrl(path));
+      const response = await engineFetch(this.engineGatewayUrl, this.buildUrl(path));
       if (!response.ok) {
         const text = await response.text();
         throw new Error(text || `HTTP ${response.status}`);
@@ -990,7 +1182,7 @@ var NonohaClient = (() => {
       return response.json();
     }
     async fetchFileRaw(filePath) {
-      const response = await fetch(this.buildUrl(filePath, true));
+      const response = await engineFetch(this.engineGatewayUrl, this.buildUrl(filePath, true));
       if (!response.ok) {
         const text2 = await response.text();
         throw new Error(text2 || `HTTP ${response.status}`);
@@ -1004,7 +1196,7 @@ var NonohaClient = (() => {
       if (options?.recursive) {
         url += (url.includes("?") ? "&" : "?") + "recursive=true";
       }
-      const response = await fetch(url, { method: "DELETE" });
+      const response = await engineFetch(this.engineGatewayUrl, url, { method: "DELETE" });
       if (!response.ok) {
         const err = await parseErrorResponse(response);
         throwApiError(err.detail, err.code);
@@ -1012,21 +1204,24 @@ var NonohaClient = (() => {
     }
     async createDirectory(path) {
       const url = this.buildUrl(path) + "?type=directory";
-      const response = await fetch(url, { method: "PUT" });
+      const response = await engineFetch(this.engineGatewayUrl, url, { method: "PUT" });
       if (!response.ok) {
         const err = await parseErrorResponse(response);
         throwApiError(err.detail, err.code);
       }
       return response.json();
     }
-    uploadFile(path, file, options) {
+    async uploadFile(path, file, options) {
+      await prepareEngine(this.engineGatewayUrl);
+      const authorization = engineAuthorization(this.engineGatewayUrl);
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        let url = this.buildUrl(path);
+        let url = `${httpBase(this.engineGatewayUrl)}${this.buildUrl(path)}`;
         if (options?.overwrite) {
           url += (url.includes("?") ? "&" : "?") + "overwrite=true";
         }
         xhr.open("PUT", url);
+        if (authorization !== null) xhr.setRequestHeader("Authorization", authorization);
         if (options?.signal) {
           options.signal.addEventListener("abort", () => xhr.abort());
         }
@@ -1089,7 +1284,7 @@ var NonohaClient = (() => {
     async initResumableUpload(path, size, overwrite) {
       let url = this.buildUrl(path) + "?upload=init";
       if (overwrite) url += "&overwrite=true";
-      const response = await fetch(url, {
+      const response = await engineFetch(this.engineGatewayUrl, url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ size })
@@ -1102,7 +1297,7 @@ var NonohaClient = (() => {
     }
     async sendChunk(path, uploadId, offset, chunk, signal) {
       const url = this.buildUrl(path) + `?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}`;
-      const response = await fetch(url, {
+      const response = await engineFetch(this.engineGatewayUrl, url, {
         method: "PUT",
         headers: { "Content-Type": "application/octet-stream" },
         body: chunk,
@@ -1116,7 +1311,7 @@ var NonohaClient = (() => {
     }
     async completeResumableUpload(path, uploadId) {
       const url = this.buildUrl(path) + `?upload_id=${encodeURIComponent(uploadId)}&upload=complete`;
-      const response = await fetch(url, { method: "POST" });
+      const response = await engineFetch(this.engineGatewayUrl, url, { method: "POST" });
       if (!response.ok) {
         const err = await parseErrorResponse(response);
         throwApiError(err.detail, err.code);
@@ -1125,7 +1320,7 @@ var NonohaClient = (() => {
     }
     async getUploadOffset(path, uploadId) {
       const url = this.buildUrl(path) + `?upload_id=${encodeURIComponent(uploadId)}`;
-      const response = await fetch(url, { method: "HEAD" });
+      const response = await engineFetch(this.engineGatewayUrl, url, { method: "HEAD" });
       if (!response.ok) return 0;
       return Number(response.headers.get("X-Upload-Offset") ?? "0");
     }
@@ -1148,8 +1343,8 @@ var NonohaClient = (() => {
       this.name = "EnvError";
     }
   };
-  async function requestEnv(url, init) {
-    const res = await fetch(url, init);
+  async function requestEnv(engineGatewayUrl, path, init) {
+    const res = await engineFetch(engineGatewayUrl, path, init);
     if (!res.ok) {
       let detail = "";
       try {
@@ -1161,22 +1356,21 @@ var NonohaClient = (() => {
     }
     return await res.json();
   }
-  function envUrl(engineGatewayUrl, name) {
-    const base = `http://${engineGatewayUrl}/node-flow/env`;
-    return name === void 0 ? base : `${base}/${encodeURIComponent(name)}`;
+  function envPath(name) {
+    return name === void 0 ? "/node-flow/env" : `/node-flow/env/${encodeURIComponent(name)}`;
   }
   function fetchEnvStatus(engineGatewayUrl) {
-    return requestEnv(envUrl(engineGatewayUrl));
+    return requestEnv(engineGatewayUrl, envPath());
   }
   function setEnv(engineGatewayUrl, name, value) {
-    return requestEnv(envUrl(engineGatewayUrl, name), {
+    return requestEnv(engineGatewayUrl, envPath(name), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ value })
     });
   }
   function clearEnv(engineGatewayUrl, name) {
-    return requestEnv(envUrl(engineGatewayUrl, name), { method: "DELETE" });
+    return requestEnv(engineGatewayUrl, envPath(name), { method: "DELETE" });
   }
   return __toCommonJS(index_exports);
 })();

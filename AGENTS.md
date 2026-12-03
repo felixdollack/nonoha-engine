@@ -79,7 +79,7 @@ echo "quit" > /tmp/engine_stdin
 netstat -ano | findstr ":8000" | findstr "LISTEN"
 taskkill //PID <PID> //F
 ```
-- **nonoha-client-js method names**: `addOutputCallback()` (not `onOutput`), `addClosedCallback()` (not `onClosed`), `dispatchInput()` (not `sendInput`). Check the nonoha-client-js source (`graph-endpoint.ts`) for the exact API.
+- **nonoha-client-js method names**: `addOutputCallback()` (not `onOutput`), `addClosedCallback()` (not `onClosed`), `dispatchInput()` (not `sendInput`). Check the nonoha-client-js source (`graph-client.ts`) for the exact API.
 
 ## Plugin Structure
 
@@ -579,39 +579,44 @@ Custom apps are HTML/JS served from `flows/default.vnf/app/` at `http://host:por
 ws://{host}:{port}/node-flow/graphs/{graph_name}/endpoint/ws
 ```
 
-The app communicates with a graph's input/output ports via binary WebSocket protocol.
+The app communicates with a graph's input/output ports via binary WebSocket protocol
+(`wss://` when the page is served over https, as behind a relay).
 
 ### Using nonoha-client.iife.js
 
 ```html
 <script src="nonoha-client.iife.js"></script>
 <script>
-  const host = window.location.hostname;
-  const port = window.location.port;
-  const endpoint = NonohaClient.makeGraphEndpoint(`${host}:${port}`, 'app');
+  // The engine serves the app: its address is the page's own (also behind a relay, on port 443)
+  const gateway = window.location.host;
+  const endpoint = NonohaClient.makeGraphEndpoint(gateway, 'app');
 
   // Listen for output data from graph
   endpoint.addOutputCallback((data) => {
     console.log('Port:', data.portName, 'Values:', data.values);
   });
 
-  // Listen for disconnection
-  endpoint.addClosedCallback((wasClean) => {
-    console.log('Disconnected', wasClean);
+  // Send data to graph input port once the socket is open
+  // (dispatchInput returns false and sends nothing before)
+  endpoint.addOpenedCallback(() => {
+    endpoint.dispatchInput({
+      portName: 'my_input',
+      values: [{
+        dataType: NonohaClient.PortDataType.Float32,
+        shape: [1],
+        array: new Float32Array([42.0])
+      }]
+    });
   });
 
-  // Connect
-  endpoint.connect();
-
-  // Send data to graph input port
-  endpoint.dispatchInput({
-    portName: 'my_input',
-    values: [{
-      dataType: NonohaClient.PortDataType.Float32,
-      shape: [1],
-      array: new Float32Array([42.0])
-    }]
+  // Open the connection again when it drops
+  endpoint.addClosedCallback((wasClean, code, reason) => {
+    setTimeout(() => { endpoint.close(); endpoint.connect(); }, 2000);
   });
+
+  // Connect: prepareEngine first takes the token a launcher (nonoha Hub) hands
+  // over in the page's address; the socket sends it when it opens
+  NonohaClient.prepareEngine(gateway).finally(() => endpoint.connect());
 </script>
 ```
 
