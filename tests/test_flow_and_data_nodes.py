@@ -175,7 +175,8 @@ def test_data_files_are_written_and_read_inside_the_nodes_folder(tmp_path):
         send("read", "big.md")
         await wait(lambda: len(errors) == 4)
         flow.finalize()
-        return written, content, errors, (vnf / "graphs" / "files.vng" / "data" / "notes" / "day" / "one.md").read_text(encoding="utf-8")
+        # The bytes as written: the texts as they came, on every OS (no "\r\n" on Windows)
+        return written, content, errors, (vnf / "graphs" / "files.vng" / "data" / "notes" / "day" / "one.md").read_bytes().decode("utf-8")
 
     written, content, errors, on_disk = asyncio.run(go())
     assert written == ["notes/day/one.md"] * 3  # in the order they were asked for

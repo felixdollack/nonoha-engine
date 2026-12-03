@@ -113,10 +113,10 @@ class DataFileWriteNode(_DataFileNode):
     def describe(cls, properties=None):
         return NodeDoc(
             description=(
-                "Writes each text it receives to the file 'path' names, inside the folder 'folder' "
-                "of the graph's data folder. 'replace' writes the file whole (a reader sees the old "
-                "file or the new one), 'append' adds the text to its end. For texts written now and "
-                "then; use Record for streams."
+                "Writes each text it receives, as it is (UTF-8, line endings unchanged), to the file "
+                "'path' names, inside the folder 'folder' of the graph's data folder. 'replace' "
+                "writes the file whole (a reader sees the old file or the new one), 'append' adds "
+                "the text to its end. For texts written now and then; use Record for streams."
             ),
             category="Data",
             inputs={
@@ -153,12 +153,13 @@ class DataFileWriteNode(_DataFileNode):
 
         def work():
             target.parent.mkdir(parents=True, exist_ok=True)
+            # newline="": the text as it came, on every OS (Windows would write "\n" as "\r\n")
             if append:
-                with open(target, "a", encoding="utf-8") as f:
+                with open(target, "a", encoding="utf-8", newline="") as f:
                     f.write(text)
             else:
                 partial = target.with_name(target.name + ".part")
-                with open(partial, "w", encoding="utf-8") as f:
+                with open(partial, "w", encoding="utf-8", newline="") as f:
                     f.write(text)
                 os.replace(partial, target)
             return relative
