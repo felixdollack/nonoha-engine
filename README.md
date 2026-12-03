@@ -154,8 +154,9 @@ uv run python main.py --debug-save-log
 ```sh
 uv sync
 
-# Run all tests with showing output
-uv run pytest tests -s
+# Run all tests with showing output; PYTHONWARNDEFAULTENCODING=1 (as CI) fails
+# every text open() without an encoding
+PYTHONWARNDEFAULTENCODING=1 uv run pytest tests -s
 ```
 
 ### Run Specific Test File

@@ -229,7 +229,7 @@ def test_the_startup_list_is_loaded_in_its_order(tmp_path):
     async def scenario(flow, vnf):
         failed = {g["name"]: g["error"] for g in flow.status()["graphs"] if g["state"] == "failed"}
         value = through(flow, -2.0, "relay") if flow.get_graph("relay") else None
-        return list(flow.graph_names), failed, value, json.loads((vnf / "flow.json").read_text())
+        return list(flow.graph_names), failed, value, json.loads((vnf / "flow.json").read_text(encoding="utf-8"))
 
     listed = ["source", "main", "relay", "alone"]
     assert run(scenario, tmp_path / "a", startup=listed, graphs=graphs) == (listed, {}, 2.0, {"graphs": listed})
@@ -423,7 +423,7 @@ def test_stop_and_start_keep_the_startup_list(tmp_path):
         with pytest.raises(GraphOperationError) as again:
             await flow.start_graph("main")
         after = through(flow, -3.0)
-        return before, stopped, after, twice.value.status, again.value.status, json.loads((vnf / "flow.json").read_text())
+        return before, stopped, after, twice.value.status, again.value.status, json.loads((vnf / "flow.json").read_text(encoding="utf-8"))
 
     before, stopped, after, twice, again, listed = run(scenario, tmp_path)
     assert before == 2.0 and after == 3.0
@@ -757,7 +757,7 @@ def test_nothing_is_written_of_a_graph_after_its_end(tmp_path, monkeypatch):
         old.notify_properties_changed(old.get_node("Abs_1"))
         await old.put_editor_model_value("nonoha-editor", "settings", "nodes.Abs_1", {"x": 9, "y": 9})
         await asyncio.sleep(old.persist._SAVE_DEBOUNCE_SECONDS + 0.2)
-        saved = json.loads((vnf / "graphs" / "source.vng" / "editors" / "nonoha-editor" / "models" / "settings.json").read_text())
+        saved = json.loads((vnf / "graphs" / "source.vng" / "editors" / "nonoha-editor" / "models" / "settings.json").read_text(encoding="utf-8"))
         return list(definition_on_disk(vnf, "source")["nodes"]), saved
 
     nodes, saved = run(scenario, tmp_path, startup=["source"], graphs={"source": SOURCE})
@@ -795,7 +795,7 @@ def test_a_new_graph_that_does_not_start_leaves_nothing_and_its_layout_goes_back
             await flow.put_graph_definition("device", failing, base_revision=flow.revision_of("device"), editor_models=layout(2))
         with pytest.raises(GraphOperationError) as fresh:
             await flow.put_graph_definition("fresh", failing, editor_models=layout(3))
-        saved = json.loads((vnf / "graphs" / "device.vng" / "editors" / "nonoha-editor" / "models" / "settings.json").read_text())
+        saved = json.loads((vnf / "graphs" / "device.vng" / "editors" / "nonoha-editor" / "models" / "settings.json").read_text(encoding="utf-8"))
         left = sorted(str(path.relative_to(vnf / "graphs")) for path in (vnf / "graphs").rglob("*") if path.is_file() and "fresh" in str(path))
         return list(StartRecorder.events), saved, fresh.value.status, left, states(flow).get("fresh")
 
@@ -813,14 +813,14 @@ def test_put_makes_a_new_graph_with_its_layout_and_the_list_is_changed_on_its_ow
         await flow.put_graph_definition("extra", SOURCE, editor_models=layout)
         await flow.put_graph_definition("parked", SOURCE, start=False)
         after_put = states(flow)
-        listed_then = json.loads((vnf / "flow.json").read_text())
+        listed_then = json.loads((vnf / "flow.json").read_text(encoding="utf-8"))
         await flow.set_startup_graphs(["source", "extra", "main"])
         with pytest.raises(GraphOperationError) as missing:
             await flow.set_startup_graphs(["source", "nowhere"])
         with pytest.raises(GraphOperationError) as bad_name:
             await flow.put_graph_definition("../escape", SOURCE)
-        saved = json.loads((vnf / "graphs" / "extra.vng" / "editors" / "nonoha-editor" / "models" / "settings.json").read_text())
-        return after_put, listed_then, states(flow), json.loads((vnf / "flow.json").read_text()), missing.value, bad_name.value.status, saved
+        saved = json.loads((vnf / "graphs" / "extra.vng" / "editors" / "nonoha-editor" / "models" / "settings.json").read_text(encoding="utf-8"))
+        return after_put, listed_then, states(flow), json.loads((vnf / "flow.json").read_text(encoding="utf-8")), missing.value, bad_name.value.status, saved
 
     after_put, listed_then, after_list, listed, missing, bad_name, saved = run(scenario, tmp_path)
     assert after_put["extra"] == ("running", False) and after_put["parked"] == ("stopped", False)
@@ -837,7 +837,7 @@ def test_what_is_asked_for_is_done_in_the_order_it_was_asked(tmp_path):
         listed = asyncio.create_task(flow.set_startup_graphs(["source", "main", "extra"]))
         stopped = asyncio.create_task(flow.stop_graph("extra"))
         await asyncio.gather(put, listed, stopped)
-        return states(flow)["extra"], json.loads((vnf / "flow.json").read_text())
+        return states(flow)["extra"], json.loads((vnf / "flow.json").read_text(encoding="utf-8"))
 
     extra, listed = run(scenario, tmp_path)
     assert extra == ("stopped", True) and listed == {"graphs": ["source", "main", "extra"]}
@@ -859,7 +859,7 @@ def test_a_read_only_engine_runs_graphs_but_writes_nothing(tmp_path):
             await flow.set_startup_graphs(["source"])
         value = through(flow, -6.0)
         flow.finalize()
-        return put.value.status, listed.value.status, value, json.loads((vnf / "flow.json").read_text())
+        return put.value.status, listed.value.status, value, json.loads((vnf / "flow.json").read_text(encoding="utf-8"))
 
     put, listed, value, flow_json = asyncio.run(go())
     assert (put, listed) == (403, 403) and value == 6.0 and flow_json == {"graphs": ["source", "main"]}
@@ -1091,7 +1091,7 @@ def test_the_operations_over_http_and_a_stopped_graphs_connections_are_closed(tm
 
         status, flow = call(port, "PUT", "/flow/startup", {"graphs": ["source"]})
         assert status == 200 and {g["name"]: g["startup"] for g in flow["graphs"]} == {"main": False, "source": True}
-        assert json.loads((tmp_path / "test.vnf" / "flow.json").read_text()) == {"graphs": ["source"]}
+        assert json.loads((tmp_path / "test.vnf" / "flow.json").read_text(encoding="utf-8")) == {"graphs": ["source"]}
         assert call(port, "PUT", "/flow/startup", {"graphs": ["nowhere"]})[0] == 422
     finally:
         stop()

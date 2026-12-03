@@ -103,7 +103,7 @@ def test_a_node_asks_the_flow_and_hears_what_became_of_it(tmp_path):
         send("startup", {"graphs": ["control"], "id": "r6"})
         send("startup", "not a list")
         await until(lambda: len(results) == 7)
-        listed = json.loads((vnf / "flow.json").read_text())
+        listed = json.loads((vnf / "flow.json").read_text(encoding="utf-8"))
         nodes = list(flow.get_graph("source").nodes)
         flow.finalize()
         return flows, results, listed, nodes
