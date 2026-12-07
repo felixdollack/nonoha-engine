@@ -26,6 +26,26 @@ from nonoha_core.data_type import (
 logger = logging.getLogger(__name__)
 
 
+def _next_batch(
+    quit_event: threading.Event, values_queue: "queue.Queue[list[Any]]"
+) -> list[Any] | None:
+    """Next queued batch for a save worker; None when the worker should end.
+
+    After the quit flag is set the queue is still read until it is empty, so
+    samples queued before stop are written, not dropped. Producers stop
+    queueing once the node leaves RECORDING, so the drain is bounded.
+    """
+    while True:
+        quitting = quit_event.is_set()
+        try:
+            if quitting:
+                return values_queue.get_nowait()
+            return values_queue.get(timeout=1)
+        except queue.Empty:
+            if quitting:
+                return None
+
+
 def _broadcast_len(values: list[Any]) -> int:
     """Get the minimum length of non-broadcast (len != 1) arrays."""
     non_broadcast = [len(arr) for arr in values if len(arr) != 1]
@@ -265,12 +285,9 @@ class RecordNode(BaseNode):
                         writer.writerow(headers)
                         file.flush()
 
-                    while not self._quit_save.is_set():
-                        try:
-                            values = self._values_queue.get(timeout=1)
-                        except queue.Empty:
-                            continue
-
+                    while (
+                        values := _next_batch(self._quit_save, self._values_queue)
+                    ) is not None:
                         len_min = _broadcast_len(values)
                         writer.writerows(
                             [arr[0 if len(arr) == 1 else i] for arr in values]
@@ -286,12 +303,9 @@ class RecordNode(BaseNode):
                         file.write(headers[0] + "\n")
                         file.flush()
 
-                    while not self._quit_save.is_set():
-                        try:
-                            values = self._values_queue.get(timeout=1)
-                        except queue.Empty:
-                            continue
-
+                    while (
+                        values := _next_batch(self._quit_save, self._values_queue)
+                    ) is not None:
                         arr = values[0]
                         for i in range(len(arr)):
                             file.write(str(arr[i]) + "\n")
@@ -963,12 +977,9 @@ class RotatingRecordNode(BaseNode):
                         writer.writerow(headers)
                         file.flush()
 
-                    while not self._quit_save.is_set():
-                        try:
-                            values = self._values_queue.get(timeout=1)
-                        except queue.Empty:
-                            continue
-
+                    while (
+                        values := _next_batch(self._quit_save, self._values_queue)
+                    ) is not None:
                         len_min = _broadcast_len(values)
                         try:
                             writer.writerows(
@@ -998,12 +1009,9 @@ class RotatingRecordNode(BaseNode):
                         file.write(headers[0] + "\n")
                         file.flush()
 
-                    while not self._quit_save.is_set():
-                        try:
-                            values = self._values_queue.get(timeout=1)
-                        except queue.Empty:
-                            continue
-
+                    while (
+                        values := _next_batch(self._quit_save, self._values_queue)
+                    ) is not None:
                         arr = values[0]
                         try:
                             for i in range(len(arr)):

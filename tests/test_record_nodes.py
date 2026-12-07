@@ -1,4 +1,5 @@
 import asyncio
+import queue
 import threading
 import time
 from contextlib import contextmanager
@@ -864,3 +865,98 @@ class TestReplayNodeCommentHandling:
         col2 = np.concatenate([values[1] for values in dispatched])
         np.testing.assert_allclose(col1, [1.0, 2.0, 3.0, 4.0])
         np.testing.assert_allclose(col2, [10.0, 20.0, 30.0, 40.0])
+
+
+# -- Stop drains queued samples --
+
+
+class _GatedQueue(queue.Queue):
+    """A queue whose reads block until opened: builds a backlog deterministically."""
+
+    def __init__(self, maxsize=0):
+        super().__init__(maxsize)
+        self.gate = threading.Event()
+
+    def get(self, block=True, timeout=None):
+        self.gate.wait()
+        return super().get(block, timeout)
+
+    def get_nowait(self):
+        self.gate.wait()
+        return super().get_nowait()
+
+
+N_QUEUED = 50
+
+
+class TestStopDrainsQueue:
+    def _record_backlog_then_stop(self, node, start_args):
+        gated = _GatedQueue(maxsize=1000)
+        node._values_queue = gated
+        with background_event_loop() as loop:
+            activate_node(node, loop)
+            node.inputs["start"].dispatch(start_args)
+            assert node._recording_status == RecordingStatus.RECORDING
+
+            for i in range(N_QUEUED):
+                node.inputs["values"].dispatch([np.array([float(i)], dtype=np.float32)])
+            # Stop while the worker has not read any of them yet
+            node.inputs["stop"].dispatch([np.array([0])])
+            assert gated.qsize() == N_QUEUED
+            gated.gate.set()
+
+            node._save_worker_thread.join(timeout=5)
+            assert not node._save_worker_thread.is_alive()
+            time.sleep(0.2)
+        assert gated.empty()
+
+    def test_record_node_csv(self, tmp_path):
+        node = RecordNode("test")
+        node.set_properties(
+            {"headers": "v", "value_type_list": "f32", "allow_overwrite": True}
+        )
+        file_path = tmp_path / "drain.csv"
+        self._record_backlog_then_stop(
+            node, [np.array([str(file_path)], dtype=np.dtypes.StringDType())]
+        )
+        lines = file_path.read_text(encoding="utf-8").strip().split("\n")
+        assert lines == ["v"] + [str(float(i)) for i in range(N_QUEUED)]
+
+    def test_record_node_text(self, tmp_path):
+        node = RecordNode("test")
+        node.set_properties(
+            {
+                "headers": "v",
+                "value_type_list": "f32",
+                "format": "text",
+                "allow_overwrite": True,
+            }
+        )
+        file_path = tmp_path / "drain.txt"
+        self._record_backlog_then_stop(
+            node, [np.array([str(file_path)], dtype=np.dtypes.StringDType())]
+        )
+        lines = file_path.read_text(encoding="utf-8").strip().split("\n")
+        assert lines == ["v"] + [str(float(i)) for i in range(N_QUEUED)]
+
+    def test_rotating_record_node_csv(self, tmp_path):
+        node = RotatingRecordNode("test")
+        node.set_properties({"headers": "v", "value_type_list": "f32"})
+        setup_parent_graph(node, tmp_path / "data")
+        self._record_backlog_then_stop(node, [np.array([1])])
+        files = list((tmp_path / "data").iterdir())
+        assert len(files) == 1
+        lines = files[0].read_text(encoding="utf-8").strip().split("\n")
+        assert lines == ["v"] + [str(float(i)) for i in range(N_QUEUED)]
+
+    def test_rotating_record_node_text(self, tmp_path):
+        node = RotatingRecordNode("test")
+        node.set_properties(
+            {"headers": "v", "value_type_list": "f32", "format": "text"}
+        )
+        setup_parent_graph(node, tmp_path / "data")
+        self._record_backlog_then_stop(node, [np.array([1])])
+        files = list((tmp_path / "data").iterdir())
+        assert len(files) == 1
+        lines = files[0].read_text(encoding="utf-8").strip().split("\n")
+        assert lines == ["v"] + [str(float(i)) for i in range(N_QUEUED)]
